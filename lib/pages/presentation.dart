@@ -42,11 +42,11 @@ import '../utils/keep_alive_service.dart';
 import '../utils/network_error.dart';
 import '../utils/problem_publish.dart';
 import '../utils/rc_problem_timing.dart';
-import '../utils/ppt_exporter.dart';
 import 'widget/answer_search_dialog.dart';
 import 'widget/suggested_answer_card.dart';
 import 'widget/courseware_question_discovery_card.dart';
 import 'widget/classroom_timeline_card.dart';
+import 'widget/ppt_export_progress_dialog.dart';
 import '../setting/theme_setting.dart';
 
 // [/新增]
@@ -3560,7 +3560,9 @@ class _PresentationPageState extends State<PresentationPage>
       }
 
       // 2. 后台 isolate 合成
-      final result = await PptExporter.build(paths);
+      if (!mounted) return;
+      final result = await buildPptWithProgressDialog(context, paths);
+      if (!mounted) return;
       if (!result.ok || result.bytes == null) {
         throw Exception(result.error ?? '生成 PDF 失败');
       }

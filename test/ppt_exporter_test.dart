@@ -21,6 +21,7 @@ int _pdfPageCount(List<int> bytes) => RegExp(
 ).allMatches(latin1.decode(bytes, allowInvalid: true)).length;
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   late Directory dir;
 
   setUp(() {
@@ -134,6 +135,81 @@ void main() {
     expect(result.error, isNotNull);
   });
 
+  test('进度按去重后的图片计数，并一直更新到组装、打包与完成', () async {
+    final a = _fakeSlide(dir, 0, png: true);
+    final b = _fakeSlide(dir, 1, png: false);
+    final updates = <PptExportProgress>[];
+    final result = await PptExporter.build([a, b, a], onProgress: updates.add);
+
+    expect(result.ok, isTrue, reason: result.error);
+    expect(result.written, 3);
+    expect(updates.map((p) => p.total), everyElement(2));
+    expect(updates.map((p) => p.current), [0, 1, 2, 2, 2, 2, 2, 2]);
+    final ratios = updates.map((p) => p.progress).toList();
+    expect(ratios, orderedEquals(ratios.toList()..sort()));
+    expect(ratios.first, 0);
+    expect(ratios.last, 1);
+    expect(updates.where((p) => p.isSaving), [updates[updates.length - 2]]);
+    expect(updates.where((p) => p.message.contains('组装')), hasLength(3));
+  });
+
+  test('图片读取失败不会发出打包或成功进度', () async {
+    final updates = <PptExportProgress>[];
+    final result = await PptExporter.build([
+      '${dir.path}/missing.png',
+    ], onProgress: updates.add);
+    expect(result.ok, isFalse);
+    expect(updates, isNotEmpty);
+    expect(updates.every((p) => p.progress < 1 && !p.isSaving), isTrue);
+  });
+
+  test('PNG 缺尾、IEND CRC 错误或 IDAT 损坏时按输入页报告失败', () async {
+    final path = _fakeSlide(dir, 0, png: true);
+    final original = File(path).readAsBytesSync();
+    final idat = latin1.decode(original).indexOf('IDAT');
+    final badEnd = original.toList()..[original.length - 1] ^= 1;
+    final badPixels = original.toList()..[idat + 4] ^= 1;
+    final damaged = File('${dir.path}/damaged.bin');
+
+    for (final bytes in [
+      original.sublist(0, original.length - 12),
+      badEnd,
+      badPixels,
+    ]) {
+      await damaged.writeAsBytes(bytes);
+      final result = await PptExporter.build([
+        damaged.path,
+        path,
+        damaged.path,
+      ]);
+      expect(result.bytes, isNull);
+      expect(result.skipped, [damaged.path, damaged.path]);
+      expect(result.written, 1);
+      expect(result.error, isNotNull);
+    }
+  });
+
+  test('以内容识别缓存中的 WebP，透明通道及重复页都保留', () async {
+    final file = File('${dir.path}/webp.bin');
+    await file.writeAsBytes(
+      base64Decode('UklGRh4AAABXRUJQVlA4TBEAAAAvH0AEEAdQmk4Ur5uBiOh/AAA='),
+    );
+    final result = await PptExporter.build([file.path, file.path]);
+    expect(result.ok, isTrue, reason: result.error);
+    expect(_pdfPageCount(result.bytes!), 2);
+    final pdf = latin1.decode(result.bytes!);
+    expect(pdf, contains('/Width 32'));
+    expect(pdf, contains('/Height 18'));
+    expect(pdf, contains('/SMask'));
+    expect(RegExp(r'/SMask\b').allMatches(pdf), hasLength(1));
+
+    final bytes = await file.readAsBytes();
+    await file.writeAsBytes(bytes.sublist(0, bytes.length - 1));
+    final truncated = await PptExporter.build([file.path]);
+    expect(truncated.bytes, isNull);
+    expect(truncated.skipped, [file.path]);
+  });
+
   test('保留 JPEG 文件头的截断图片仍须拒绝整份导出', () async {
     final image = img.Image(width: 160, height: 90);
     for (var y = 0; y < image.height; y++) {
@@ -172,6 +248,7 @@ void main() {
   test('完整 JPEG 带尾随数据或嵌入缩略图结束标记仍可导出', () async {
     final jpeg = img.encodeJpg(img.Image(width: 160, height: 90));
     for (final bytes in [
+      [...jpeg, 0, 0, 0],
       [...jpeg, 0, 1, 2, 3],
       [...jpeg.take(2), 0xff, 0xe1, 0, 5, 0xff, 0xd9, 0, ...jpeg.skip(2)],
     ]) {

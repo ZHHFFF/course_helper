@@ -28,8 +28,8 @@ import '../../cache/ppt_cache.dart';
 import '../../cache/slide_scanner.dart';
 import '../../models/presentation.dart';
 import '../../utils/app_logger.dart';
-import '../../utils/ppt_exporter.dart';
 import '../widget/miuix_nav_metrics.dart';
+import '../widget/ppt_export_progress_dialog.dart';
 
 /// 离线浏览一份已缓存的课件。
 class CoursewareViewer extends StatefulWidget {
@@ -388,7 +388,9 @@ class CoursewareViewerState extends State<CoursewareViewer> {
         return;
       }
 
-      final result = await PptExporter.build(paths);
+      if (!mounted) return;
+      final result = await buildPptWithProgressDialog(context, paths);
+      if (!mounted) return;
       if (!result.ok || result.bytes == null) {
         throw Exception(result.error ?? '生成 PDF 失败');
       }
