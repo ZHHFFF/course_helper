@@ -10,8 +10,11 @@ class CXImageApi extends Api {
 
   /// 上传图片到学习通云盘
   Future<String?> uploadImage(File imageFile) async {
+    final userId = user?.uid;
+    if (userId == null || userId.isEmpty) return null;
+
     final tokenUrl = 'https://pan-yz.chaoxing.com/api/token/uservalid';
-    final tokenResponse = await ApiService.sendRequest(tokenUrl);
+    final tokenResponse = await ApiService.sendRequest(tokenUrl, userId: userId);
 
     if (tokenResponse == null || tokenResponse.data == null) {
       debugPrint('Failed to get token');
@@ -22,11 +25,15 @@ class CXImageApi extends Api {
     final crcUrl = 'https://pan-yz.chaoxing.com/api/crcStorageStatus';
     final crc = await EncryptionUtil.getCRC(imageFile);
     final crcParams = {
-      'puid': user!.uid,
+      'puid': userId,
       'crc': crc,
       '_token': token
     };
-    final crcResponse = await ApiService.sendRequest(crcUrl, params: crcParams);
+    final crcResponse = await ApiService.sendRequest(
+      crcUrl,
+      params: crcParams,
+      userId: userId,
+    );
     if (crcResponse == null) return null;
     
     final data = crcResponse.data;
@@ -44,12 +51,17 @@ class CXImageApi extends Api {
 
     final formData = FormData.fromMap({
       'file': await MultipartFile.fromFile(imageFile.path, filename: fileName),
-      'puid': user!.uid
+      'puid': userId
     });
 
     final uploadUrl = 'https://pan-yz.chaoxing.com/upload?_from=mobilelearn&_token=$token';
 
-    final uploadResponse = await ApiService.sendRequest(uploadUrl, method: "POST", body: formData);
+    final uploadResponse = await ApiService.sendRequest(
+      uploadUrl,
+      method: 'POST',
+      body: formData,
+      userId: userId,
+    );
     if (uploadResponse == null) return null;
     
     final objectId = uploadResponse.data['data']['objectId'];

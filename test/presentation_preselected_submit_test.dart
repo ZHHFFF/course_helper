@@ -11,6 +11,7 @@ import 'package:course_helper/pages/presentation.dart';
 import 'package:course_helper/session/account.dart';
 import 'package:course_helper/setting/auto_answer_setting.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 // ignore: depend_on_referenced_packages
 import 'package:image_picker_platform_interface/image_picker_platform_interface.dart';
@@ -194,6 +195,59 @@ void main() {
     await finish(tester);
     AccountManager.allAccounts.clear();
     await mount(tester);
+  }
+
+  for (final problemType in [1, 2]) {
+    testWidgets('题型 $problemType 长按复制，轻点切换答案且仍保存草稿', (tester) async {
+      (slide['problem'] as Map)['problemType'] = problemType;
+      final copied = <String>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied.add((call.arguments as Map)['text'] as String);
+        }
+        return null;
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+      });
+
+      await mount(tester);
+      final stem = find.text('题目一');
+      final first = find.text('A. 选项一');
+      final second = find.text('B. 选项二');
+      Object? selected() => problemType == 1
+          ? tester
+                .widget<RadioGroup<String>>(find.byType(RadioGroup<String>))
+                .groupValue
+          : tester
+                .widgetList<CheckboxListTile>(find.byType(CheckboxListTile))
+                .map((tile) => tile.value)
+                .toList();
+      final empty = problemType == 1 ? null : [false, false];
+      final answer = problemType == 1 ? 'A' : [true, false];
+
+      await tester.ensureVisible(stem);
+      await tester.longPress(stem);
+      await tester.pump();
+      expect(copied, ['题目一']);
+      expect(selected(), empty);
+
+      await tester.ensureVisible(first);
+      await tester.tap(first);
+      await flushClassroomTasks(tester);
+      expect(selected(), answer);
+
+      await tester.ensureVisible(second);
+      await tester.longPress(second);
+      await flushClassroomTasks(tester);
+      expect(copied, ['题目一', 'B. 选项二']);
+      expect(selected(), answer);
+
+      await reenter(tester);
+      expect(selected(), answer);
+      await finish(tester);
+    });
   }
 
   testWidgets('退出重进恢复预选答案，普通退出不标记课堂结束，恢复后可自动提交', (tester) async {

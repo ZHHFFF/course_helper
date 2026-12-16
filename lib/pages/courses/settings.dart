@@ -70,6 +70,7 @@ class _CourseSettingsPageState extends State<CourseSettingsPage> {
   }
 
   Future<void> _pickAndUploadImage(ImageSource source) async {
+    final api = CXImageApi();
     try {
       final picker = ImagePicker();
       List<XFile> pickedFiles;
@@ -92,7 +93,6 @@ class _CourseSettingsPageState extends State<CourseSettingsPage> {
         });
 
         try {
-          final api = CXImageApi();
           final objectId = await api.uploadImage(File(pickedFile.path));
           if (!mounted) return false;
 

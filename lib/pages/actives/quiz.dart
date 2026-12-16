@@ -1003,6 +1003,7 @@ class _QuizPageState extends State<QuizPage> {
   }
 
   Future<void> _pickImages(dynamic quiz, int quizIndex) async {
+    final api = CXImageApi();
     try {
       final ImagePicker picker = ImagePicker();
 
@@ -1012,7 +1013,6 @@ class _QuizPageState extends State<QuizPage> {
         final uploadFutures = images.map((image) async {
           try {
             final file = File(image.path);
-            final api = CXImageApi();
             final objectId = await api.uploadImage(file);
             if (objectId != null) {
               return {'image': image, 'objectId': objectId};
