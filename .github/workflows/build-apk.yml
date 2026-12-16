@@ -24,9 +24,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # 沿用已发布 test99 的 6000 偏移，确保可以覆盖安装。
+      # 传给 Flutter 的 build-number 沿用 4000 偏移；ARM64 分包还会加 2000。
       - name: Set APK version code
-        run: echo "VERSION_CODE=$((6000 + BUILD_NUMBER))" >> "$GITHUB_ENV"
+        run: echo "VERSION_CODE=$((4000 + BUILD_NUMBER))" >> "$GITHUB_ENV"
 
       # ⚠️ `cache: gradle` 必须开（2026-09-24 加）。
       #
@@ -89,7 +89,7 @@ jobs:
       - name: Run unit tests
         run: flutter test
 
-      # versionCode 用 6000 + run_number；versionName 带上第几次构建，
+      # ARM64 APK 的 versionCode 为 6000 + run_number；versionName 带上构建号，
       # 这样在手机「应用信息」里也能看出装的是哪一版。
       - name: Build release APK (arm64-v8a only)
         run: |
@@ -113,7 +113,7 @@ jobs:
             echo "| 项 | 值 |"
             echo "| --- | --- |"
             echo "| 文件 | \`${NAME}\` |"
-            echo "| versionCode | ${{ env.VERSION_CODE }} |"
+            echo "| versionCode | $((VERSION_CODE + 2000)) |"
             echo "| versionName | 1.2.3-test${{ env.BUILD_NUMBER }} |"
             echo "| commit | \`${{ github.sha }}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
