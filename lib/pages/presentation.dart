@@ -3381,10 +3381,7 @@ class _PresentationPageState extends State<PresentationPage>
     return GestureDetector(
       onLongPress: () async {
         await Clipboard.setData(ClipboardData(text: text));
-        if (!mounted) return;
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(const SnackBar(content: Text('已复制')));
+        _toast('已复制');
       },
       child: Text(text, style: style),
     );

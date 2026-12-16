@@ -213,9 +213,15 @@ void main() {
       });
 
       await mount(tester);
-      final stem = find.text('题目一');
-      final first = find.text('A. 选项一');
-      final second = find.text('B. 选项二');
+      Finder copyableText(String text) => find.byWidgetPredicate(
+        (widget) =>
+            widget is GestureDetector &&
+            widget.onLongPress != null &&
+            (widget.child is Text && (widget.child as Text).data == text),
+      );
+      final stem = copyableText('题目一');
+      final first = copyableText('A. 选项一');
+      final second = copyableText('B. 选项二');
       Object? selected() => problemType == 1
           ? tester
                 .widget<RadioGroup<String>>(find.byType(RadioGroup<String>))

@@ -14,6 +14,7 @@ import 'package:course_helper/setting/auto_answer_setting.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
 // ignore: depend_on_referenced_packages
 import 'package:image_picker_platform_interface/image_picker_platform_interface.dart';
 
@@ -74,7 +75,9 @@ void main() {
       await AccountManager.addAccount(user);
     }
     AccountManager.setCurrentSessionTemp(alice.uid);
-    image = await File('${env.root.path}/local.jpg').writeAsBytes([1, 2, 3]);
+    image = await File(
+      '${env.root.path}/local.png',
+    ).writeAsBytes(img.encodePng(img.Image(width: 1, height: 1)));
     requests = [];
   });
 
