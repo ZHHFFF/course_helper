@@ -1,0 +1,64 @@
+name: Publish verified test101 APK
+
+on:
+  push:
+    branches: [release/test101]
+
+# Publishing this verified build is explicitly authorized by the repository owner.
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ZHHFFF/course_helper
+      RELEASE_TAG: test-apk-rainclassroom-test101
+      APK_NAME: course-helper-1.2.3-test101-1f2d880-arm64.apk
+    steps:
+      - name: Download and verify the existing signed APK
+        run: |
+          set -euo pipefail
+          mkdir -p artifact
+          gh run download 50096771075 --repo "$GH_REPO" \
+            --name "$APK_NAME" --dir artifact
+          # Verify the exact bytes already inspected for package, ABI and signature.
+          printf '%s  %s\n' \
+            '94e8bdef71132ccf9e29cbaf177317519b72e0d6af4ca6721bff39b2d9fd1c2f' \
+            "artifact/$APK_NAME" | sha256sum --check
+
+      - name: Prepare release notes
+        run: |
+          cat > release-notes.md <<'NOTES'
+          ## 更新内容
+
+          - 学习通上传从开始到完成使用同一账号会话，覆盖测验、设置和指定用户入口。
+          - 雨课堂实时演示长按题干、单选或多选文字即可复制，轻点仍然答题。
+
+          ## 安装与验证
+
+          - Android 7.0 及以上，arm64-v8a，com.anerycoft.coursehelper，versionCode 6101。
+          - apksigner 验证与 test99 使用相同证书。尚未完成安卓真机升级或真实课堂验证。
+          - Flutter 3.47.9 本地全量 684 项通过、7 项跳过，静态检查无错误和警告。
+          - [主分支构建 #101](https://github.com/ZHHFFF/course_helper/actions/runs/50096771075)，源码 1f2d880efc98ed12f01d43582a1a4eb844eb5cd2
+          - APK SHA-256 94e8bdef71132ccf9e29cbaf177317519b72e0d6af4ca6721bff39b2d9fd1c2f
+          NOTES
+
+      - name: Upload verified APK to a draft release
+        run: |
+          set -euo pipefail
+          # Keep the release hidden until the verified APK upload is complete.
+          gh release create "$RELEASE_TAG" "artifact/$APK_NAME" \
+            --repo "$GH_REPO" \
+            --target 1f2d880efc98ed12f01d43582a1a4eb844eb5cd2 \
+            --title "学习通上传修复与雨课堂长按复制 1.2.3-test101" \
+            --notes-file release-notes.md --draft --prerelease
+
+      - name: Publish completed release
+        run: |
+          set -euo pipefail
+          gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --draft=false --latest=false
+          gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json url,tagName,isDraft,isPrerelease,assets
