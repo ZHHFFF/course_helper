@@ -1,0 +1,66 @@
+name: Publish verified test103 APK
+
+on:
+  push:
+    branches: [release/test103]
+
+# Publishing this verified build is explicitly authorized by the repository owner.
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ZHHFFF/course_helper
+      RELEASE_TAG: test-apk-rainclassroom-test103
+      APK_NAME: course-helper-1.2.3-test103-6fb7e1c-arm64.apk
+    steps:
+      - name: Download and verify the existing signed APK
+        run: |
+          set -euo pipefail
+          mkdir -p artifact
+          gh run download 50100713252 --repo "$GH_REPO" \
+            --name "$APK_NAME" --dir artifact
+          # Verify the exact bytes already inspected for package, ABI and signature.
+          printf '%s  %s\n' \
+            'd7ce2332bad242b43c4049a547a92c36175680141040e420869874709f742482' \
+            "artifact/$APK_NAME" | sha256sum --check
+
+      - name: Prepare release notes
+        run: |
+          cat > release-notes.md <<'NOTES'
+          ## 更新内容
+
+          - 底栏「课件 → 对应课程」中，点击「展开课件」查看同一课堂的所有已缓存课件。单份课件仍可直接打开。
+          - 打开其中一份后，点右上角 PDF 只导出这一份。缺页时提示先补齐。无法确定归属的旧缓存保留在本地列表。
+          - 雨课堂实时演示支持长按复制题干、单选和多选文字，轻点仍然选择答案。
+          - 学习通图片上传全程沿用开始时选定的账号，覆盖测验、设置和指定用户入口。
+
+          ## 安装与验证
+
+          - Android 7.0 及以上，arm64-v8a，com.anerycoft.coursehelper，versionCode 6103。
+          - apksigner 验证与 test99 使用相同证书。尚未完成安卓真机升级或真实课堂验证。
+          - Flutter 3.47.9 本地全量 685 项通过、7 项跳过，静态检查无错误和警告。
+          - [主分支构建 #103](https://github.com/ZHHFFF/course_helper/actions/runs/50100713252)，源码 6fb7e1c0edd9d837413d65468ad1399968b097ad
+          - APK SHA-256 d7ce2332bad242b43c4049a547a92c36175680141040e420869874709f742482
+          NOTES
+
+      - name: Upload verified APK to a draft release
+        run: |
+          set -euo pipefail
+          # Keep the release hidden until the verified APK upload is complete.
+          gh release create "$RELEASE_TAG" "artifact/$APK_NAME" \
+            --repo "$GH_REPO" \
+            --target 6fb7e1c0edd9d837413d65468ad1399968b097ad \
+            --title "多课件浏览与导出、雨课堂复制和学习通上传修复 1.2.3-test103" \
+            --notes-file release-notes.md --draft --prerelease
+
+      - name: Publish completed release
+        run: |
+          set -euo pipefail
+          gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --draft=false --latest=false
+          gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json url,tagName,isDraft,isPrerelease,assets
