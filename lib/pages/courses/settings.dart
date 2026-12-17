@@ -32,6 +32,7 @@ class _CourseSettingsPageState extends State<CourseSettingsPage> {
   late TextEditingController _longitudeController;
   List<String> _imageObjectIds = [];
   final Map<String, String> _localImagePaths = {};
+  final _uploadSnackbarHost = MiuixSnackbarHostState();
   bool _isLoading = false;
   String? _addressError;
   String? _latitudeError;
@@ -62,6 +63,7 @@ class _CourseSettingsPageState extends State<CourseSettingsPage> {
 
   @override
   void dispose() {
+    _uploadSnackbarHost.dispose();
     _classroomController.dispose();
     _addressController.dispose();
     _latitudeController.dispose();
@@ -70,6 +72,7 @@ class _CourseSettingsPageState extends State<CourseSettingsPage> {
   }
 
   Future<void> _pickAndUploadImage(ImageSource source) async {
+    final api = CXImageApi();
     try {
       final picker = ImagePicker();
       List<XFile> pickedFiles;
@@ -92,7 +95,6 @@ class _CourseSettingsPageState extends State<CourseSettingsPage> {
         });
 
         try {
-          final api = CXImageApi();
           final objectId = await api.uploadImage(File(pickedFile.path));
           if (!mounted) return false;
 
@@ -127,22 +129,15 @@ class _CourseSettingsPageState extends State<CourseSettingsPage> {
       final successCount = results.where((r) => r).length;
       final failCount = results.length - successCount;
 
-      if (mounted) {
-        if (failCount == 0) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('成功上传 $successCount 张图片')),
-          );
-        } else {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('上传完成：成功 $successCount 张，失败 $failCount 张')),
-          );
-        }
-      }
+      if (!mounted) return;
+      _uploadSnackbarHost.showSnackbar(
+        failCount == 0
+            ? '成功上传 $successCount 张图片'
+            : '上传完成：成功 $successCount 张，失败 $failCount 张',
+      );
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('选择图片错误：$e')),
-      );
+      _uploadSnackbarHost.showSnackbar('选择图片错误：$e');
     }
   }
 
@@ -333,6 +328,7 @@ class _CourseSettingsPageState extends State<CourseSettingsPage> {
     return Material(
       type: MaterialType.transparency,
       child: MiuixScaffold(
+      snackbarHost: MiuixSnackbarHost(state: _uploadSnackbarHost),
       topBar: MiuixTopAppBar(
         title: '课程设置',
         blurred: ThemeSetting.blurOf(context),

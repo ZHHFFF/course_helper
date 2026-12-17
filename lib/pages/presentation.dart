@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_miuix/miuix.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:photo_manager/photo_manager.dart';
@@ -2703,7 +2704,7 @@ class _PresentationPageState extends State<PresentationPage>
                                     ),
                                     if (_isProblemExpanded) ...[
                                       const SizedBox(height: 12),
-                                      Text(
+                                      _copyableProblemText(
                                         _currentProblem!.body,
                                         style: const TextStyle(
                                           fontSize: 15,
@@ -3376,6 +3377,16 @@ class _PresentationPageState extends State<PresentationPage>
     );
   }
 
+  Widget _copyableProblemText(String text, {TextStyle? style}) {
+    return GestureDetector(
+      onLongPress: () async {
+        await Clipboard.setData(ClipboardData(text: text));
+        _toast('已复制');
+      },
+      child: Text(text, style: style),
+    );
+  }
+
   Widget _buildChoiceOptions() {
     if (_currentProblem == null) return const SizedBox.shrink();
 
@@ -3396,7 +3407,7 @@ class _PresentationPageState extends State<PresentationPage>
         children: options.map((option) {
           return RadioListTile<String>(
             value: option.key,
-            title: Text('${option.key}. ${option.value}'),
+            title: _copyableProblemText('${option.key}. ${option.value}'),
             contentPadding: const EdgeInsets.symmetric(horizontal: 8),
             activeColor: Theme.of(context).colorScheme.primary,
             controlAffinity: ListTileControlAffinity.trailing,
@@ -3421,7 +3432,7 @@ class _PresentationPageState extends State<PresentationPage>
         final isSelected = (_answer ?? []).contains(key);
         return CheckboxListTile(
           value: isSelected,
-          title: Text('$key. ${option.value}'),
+          title: _copyableProblemText('$key. ${option.value}'),
           contentPadding: const EdgeInsets.symmetric(horizontal: 8),
           activeColor: Theme.of(context).colorScheme.primary,
           controlAffinity: ListTileControlAffinity.trailing,
