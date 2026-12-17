@@ -1,4 +1,9 @@
+import 'dart:convert';
 import 'dart:io';
+
+import 'package:course_helper/api/api_service.dart';
+import 'package:course_helper/cache/cached_image.dart';
+import 'package:image/image.dart' as img;
 
 import 'package:course_helper/cache/course_cache.dart';
 import 'package:course_helper/cache/ppt_cache.dart';
@@ -12,6 +17,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/classroom_test_env.dart';
+import 'support/json_http_adapter.dart';
 
 const _cachedPpt = {
   'title': '导航课件',
@@ -92,6 +98,125 @@ void main() {
     ThemeSetting.mode.value = ThemeMode.system;
     ThemeSetting.blurEnabled.value = true;
     await env.dispose();
+  });
+
+  testWidgets('课件入口按课堂展开并只导出当前课件，缺页拒绝导出', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(480, 1300));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final shared = <String>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('dev.fluttercommunity.plus/share'),
+      (call) async {
+        shared.add((call.arguments['paths'] as List).single as String);
+        return 'success';
+      },
+    );
+    ApiService.debugSetHttpClientAdapter(
+      JsonHttpAdapter(
+        (options) async => {
+          'code': 0,
+          'data': options.uri.path.contains('/logs/learn/')
+              ? [
+                  {
+                    'id': 'act2',
+                    'type': 14,
+                    'title': '另一课堂',
+                    'courseware_id': 'L2',
+                    'presentations': ['A'],
+                  },
+                  {
+                    'id': 'act1',
+                    'type': 14,
+                    'title': '第一课堂',
+                    'courseware_id': 'L1',
+                    'presentations': ['A', 'B'],
+                  },
+                ]
+              : [],
+        },
+      ),
+    );
+    await tester.runAsync(() async {
+      final image = img.encodePng(img.Image(width: 100, height: 75));
+      for (final (lesson, id, count) in [
+        ('L1', 'A', 1),
+        ('L1', 'B', 2),
+        ('L1', 'C', 3),
+        ('L2', 'A', 4),
+        ('old', 'other', 1),
+      ]) {
+        final url = 'https://example.invalid/$lesson/$id.png';
+        await PptCache.save(
+          lesson,
+          id,
+          {
+            ..._cachedPpt,
+            'title': '讲义$lesson$id',
+            'slides': [
+              for (var i = 0; i < count; i++)
+                {
+                  'index': i,
+                  'cover': id == 'C' && i == 2
+                      ? 'https://example.invalid/missing.png'
+                      : url,
+                },
+            ],
+          },
+          courseId: 'test-course',
+          courseName: '多课件课程',
+        );
+        await (await SlideImageStore.fileFor(lesson, url)).writeAsBytes(image);
+      }
+    });
+    await _mountCourseware(tester);
+    await tester.tap(find.text('多课件课程'));
+    await _waitFor(tester, find.text('展开课件'));
+    expect(find.text('3 份课件 · 2 份完整'), findsOneWidget);
+    expect(find.text('其他本地已缓存课件 (1)'), findsOneWidget);
+    expect(find.text('讲义oldother'), findsOneWidget);
+    expect(find.text('讲义L1A'), findsNothing);
+    await tester.tap(find.text('展开课件'));
+    await tester.pumpAndSettle();
+    for (final id in ['A', 'B', 'C']) {
+      final title = '讲义L1$id';
+      expect(find.text(title), findsOneWidget);
+      await tester.ensureVisible(find.text(title));
+      await tester.tap(find.text(title));
+      await _waitFor(tester, find.byType(CoursewareViewer));
+      await flushClassroomTasks(tester);
+      final viewer = tester.widget<CoursewareViewer>(
+        find.byType(CoursewareViewer),
+      );
+      expect((viewer.lessonId, viewer.presentationId), ('L1', id));
+      await tester.tap(find.byIcon(Icons.picture_as_pdf_outlined));
+      if (id == 'C') {
+        await _waitFor(tester, find.textContaining('导出会缺页'));
+        expect(shared, hasLength(2));
+      } else {
+        final pages = id == 'A' ? 1 : 2;
+        for (var i = 0; i < 40 && shared.length < pages; i++) {
+          await flushClassroomTasks(tester);
+        }
+        expect(shared, hasLength(pages));
+        expect(shared.last, contains(title));
+        final pdf = latin1.decode(File(shared.last).readAsBytesSync());
+        expect(RegExp(r'/Type\s*/Page\b').allMatches(pdf), hasLength(pages));
+      }
+      await tester.tap(find.byIcon(Icons.arrow_back_ios_new));
+      await tester.pumpAndSettle();
+    }
+    await tester.tap(find.text('收起课件'));
+    await tester.pumpAndSettle();
+    expect(find.text('讲义L1A'), findsNothing);
+    await tester.tap(find.text('另一课堂'));
+    await _waitFor(tester, find.byType(CoursewareViewer));
+    final single = tester.widget<CoursewareViewer>(
+      find.byType(CoursewareViewer),
+    );
+    expect((single.lessonId, single.presentationId), ('L2', 'A'));
+    await flushClassroomTasks(tester);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await flushClassroomTasks(tester);
   });
 
   for (final dark in [false, true]) {
