@@ -141,13 +141,14 @@ void main() {
     }
     PptCache.clearMemory();
 
-    final result = await RCCrawler.crawlLessonPresentation(
+    final result = await RCCrawler.crawlLessonPresentations(
       lessonId: 'lesson',
       courseId: 'course',
       courseName: '历史课',
       presentationId: 'ppt',
     );
-    expect(result?.slides.length, 2);
+    expect(result.complete, {'ppt'});
+    expect(result.failed, isEmpty);
   });
 
   test('一张图失败时未完整，已下载文件与 metadata 保留', () async {

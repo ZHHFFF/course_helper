@@ -28,8 +28,8 @@ import '../../cache/ppt_cache.dart';
 import '../../cache/slide_scanner.dart';
 import '../../models/presentation.dart';
 import '../../utils/app_logger.dart';
-import '../../utils/ppt_exporter.dart';
 import '../widget/miuix_nav_metrics.dart';
+import '../widget/ppt_export_progress_dialog.dart';
 
 /// 离线浏览一份已缓存的课件。
 class CoursewareViewer extends StatefulWidget {
@@ -366,19 +366,11 @@ class CoursewareViewerState extends State<CoursewareViewer> {
     try {
       final pageUrls = SlideScanner.exportPageUrlsOf(presentation.slides);
       if (pageUrls.isEmpty) throw Exception('这份课件没有任何图片');
-      final urls = SlideScanner.imageUrlsOf(presentation.slides);
-
-      // 资源只查一次磁盘，再按 slide 原顺序生成页面（离线、不下载）。
-      final pathByUrl = <String, String>{};
-      for (final url in urls) {
-        final file = await SlideImageStore.existing(widget.lessonId, url);
-        if (file != null) pathByUrl[url] = file.path;
-      }
-      final paths = <String>[
-        for (final url in pageUrls)
-          if (pathByUrl[url] != null) pathByUrl[url]!,
-      ];
-
+      final paths = await SlideImageStore.cachedPagePaths(
+        widget.lessonId,
+        pageUrls,
+      );
+      if (!mounted) return;
       if (paths.length != pageUrls.length) {
         AppLogger.w(_tag, '拒绝导出：只有 ${paths.length}/${pageUrls.length} 页有缓存');
         _toast(
@@ -388,7 +380,9 @@ class CoursewareViewerState extends State<CoursewareViewer> {
         return;
       }
 
-      final result = await PptExporter.build(paths);
+      if (!mounted) return;
+      final result = await buildPptWithProgressDialog(context, paths);
+      if (!mounted) return;
       if (!result.ok || result.bytes == null) {
         throw Exception(result.error ?? '生成 PDF 失败');
       }
