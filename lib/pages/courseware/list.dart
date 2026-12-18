@@ -41,7 +41,6 @@ import '../../cache/cached_image.dart';
 import '../../cache/course_cache.dart';
 import '../../cache/ppt_cache.dart';
 import '../../models/course.dart';
-import '../../models/presentation.dart';
 import '../../models/rc_activity.dart';
 import '../../platform.dart';
 import '../../session/account.dart';
@@ -258,6 +257,7 @@ class _CoursewarePageState extends State<CoursewarePage> {
       _viewerPpt = null;
       _activities = [];
       _expanded.clear();
+      _pendingIds.clear();
       _groups.clear();
       _activitiesLoading = false;
       _crawlingIds.clear();
@@ -481,6 +481,7 @@ class _CoursewarePageState extends State<CoursewarePage> {
       _completePresentationKeys.clear();
       _activities = [];
       _expanded.clear();
+      _pendingIds.clear();
       _groups.clear();
       _activitiesLoading = false;
       _topBarInset = 0;
@@ -518,6 +519,7 @@ class _CoursewarePageState extends State<CoursewarePage> {
   }
 
   final _expanded = <RCActivity>{};
+  final _pendingIds = <RCActivity, Set<String>>{};
   final _groups = <RCActivity?, List<CachedPresentation>>{};
 
   // 同一份缓存只分配一次。课堂目录优先于可能被多节课复用的课件 ID。
@@ -600,43 +602,40 @@ class _CoursewarePageState extends State<CoursewarePage> {
   /// 判定活动是否已有本地缓存
   bool _isActivityCached(RCActivity act) {
     final group = _groups[act];
-    return group != null && group.every(_isComplete);
+    if (group == null ||
+        !group.every(_isComplete) ||
+        _pendingIds[act]?.isNotEmpty == true) {
+      return false;
+    }
+    final ids = group.map((ppt) => ppt.presentationId).toSet();
+    return !act.isLesson || ids.containsAll(act.presentationIds);
   }
 
   /// 单个与批量抓取共用候选参数，不共享它们的状态/异常生命周期。
-  Future<Presentation?> _fetchActivityPresentation(
+  Future<LessonDownload> _fetchActivityPresentation(
     _CourseEntry entry,
     RCActivity act,
   ) async {
-    final group = _groups[act] ?? const <CachedPresentation>[];
-    // 多份缓存时，不能让已完整的第一份短路其余课件的补图。
-    if (group.length > 1) {
-      Presentation? repaired;
-      for (final ppt in group.where((p) => !_isComplete(p))) {
-        if (!mounted || _entry != entry) return null;
-        final data = await PptCache.load(ppt.lessonId, ppt.presentationId);
-        if (data == null ||
-            !await SlideImageStore.ensureAllSlides(ppt.lessonId, data.slides)) {
-          throw const IncompletePresentationException();
-        }
-        repaired = data;
-      }
-      return repaired;
-    }
-    final cached = group.firstOrNull;
-    return RCCrawler.crawlLessonPresentation(
-      lessonId: act.coursewareId.isNotEmpty
-          ? act.coursewareId
-          : (cached?.lessonId ?? act.id),
+    final lessonId = act.coursewareId.isNotEmpty ? act.coursewareId : act.id;
+    final result = await RCCrawler.crawlLessonPresentations(
+      lessonId: lessonId,
       courseId: entry.courseId,
       courseName: entry.name,
       classroomId: entry.classId.isNotEmpty ? entry.classId : act.classroomId,
-      presentationId: act.presentationId?.isNotEmpty == true
-          ? act.presentationId
-          : cached?.presentationId,
-      presentationIds: act.presentationIds,
+      presentationId: act.presentationId,
+      presentationIds: [
+        ...?_pendingIds[act],
+        for (final ppt in _groups[act] ?? const <CachedPresentation>[])
+          if (ppt.lessonId == lessonId) ppt.presentationId,
+      ],
       activity: act,
     );
+    if (mounted && _entry == entry) {
+      _pendingIds[act] = result.failed;
+      _rememberActivityLessonIds(entry, act);
+      await _refreshPresentations(entry);
+    }
+    return result;
   }
 
   /// 抓取单个活动对应的课件 PPT
@@ -650,25 +649,17 @@ class _CoursewarePageState extends State<CoursewarePage> {
     _toast('正在抓取「${act.title}」课件 PPT...');
 
     try {
-      final pres = await _fetchActivityPresentation(entry, act);
-
+      final result = await _fetchActivityPresentation(entry, act);
       if (!mounted || _entry != entry) return;
-      if (pres != null) {
-        _toast(
-          '抓取成功：${pres.title.isNotEmpty ? pres.title : act.title}（${pres.slides.length} 页）',
-        );
-        _rememberActivityLessonIds(entry, act);
-        await _refreshPresentations(entry);
-      } else {
-        _toast('未抓取到有效 PPT（可能老师未上传或该活动无课件）');
-      }
-    } on IncompletePresentationException {
-      _toast('课件未完整下载，已下载部分已保留；再次抓取可补齐');
-      _rememberActivityLessonIds(entry, act);
-      await _refreshPresentations(entry);
+      final count = result.complete.length;
+      _toast(
+        result.failed.isEmpty
+            ? '已缓存 $count 份课件'
+            : '已缓存 $count 份，${result.failed.length} 份未完成，可继续抓取',
+      );
     } catch (e) {
       AppLogger.w(_tag, '抓取课件失败：$e');
-      _toast('抓取课件失败：$e');
+      if (mounted && _entry == entry) _toast('抓取课件失败：$e');
     } finally {
       if (mounted) {
         setState(() => _crawlingIds.remove(crawlKey));
@@ -702,18 +693,9 @@ class _CoursewarePageState extends State<CoursewarePage> {
       final crawlKey = act.coursewareId.isNotEmpty ? act.coursewareId : act.id;
       setState(() => _crawlingIds.add(crawlKey));
       try {
-        final pres = await _fetchActivityPresentation(entry, act);
-        if (pres != null) {
-          successCount++;
-          _rememberActivityLessonIds(entry, act);
-          await _refreshPresentations(entry);
-        } else {
-          metadataFailedCount++;
-        }
-      } on IncompletePresentationException {
-        incompleteCount++;
-        _rememberActivityLessonIds(entry, act);
-        await _refreshPresentations(entry);
+        final result = await _fetchActivityPresentation(entry, act);
+        successCount += result.complete.length;
+        incompleteCount += result.failed.length;
       } catch (e) {
         metadataFailedCount++;
         AppLogger.w(_tag, '批量抓取课件出错 $crawlKey：$e');
@@ -853,6 +835,7 @@ class _CoursewarePageState extends State<CoursewarePage> {
           _entry = null;
           _activities = [];
           _expanded.clear();
+          _pendingIds.clear();
           _groups.clear();
           _activitiesLoading = false;
         case _Stage.courseList:
@@ -1240,11 +1223,20 @@ class _CoursewarePageState extends State<CoursewarePage> {
         final group = _groups[act] ?? const <CachedPresentation>[];
         items.add(_buildActivityTile(context, act, group));
         if (group.length > 1 && _expanded.contains(act)) {
+          final titles = <String>{};
+          final duplicates = <String>{
+            for (final ppt in group)
+              if (!titles.add(ppt.displayTitle)) ppt.displayTitle,
+          };
           for (final ppt in group) {
             items.add(
               Padding(
                 padding: const EdgeInsets.only(left: 16),
-                child: _buildPptTile(context, ppt),
+                child: _buildPptTile(
+                  context,
+                  ppt,
+                  showId: duplicates.contains(ppt.displayTitle),
+                ),
               ),
             );
           }
@@ -1618,7 +1610,7 @@ class _CoursewarePageState extends State<CoursewarePage> {
                           multiple
                               ? '${group.length} 份课件 · ${group.where(_isComplete).length} 份完整'
                               : isCached
-                              ? '${isComplete ? '' : '图片未完整 · '}${cachedPpt.slideCount} 页 · ${_formatDate(cachedPpt.savedAt)} · ${_formatBytes(cachedPpt.bytes)}'
+                              ? '${_isComplete(cachedPpt) ? '' : '图片未完整 · '}${cachedPpt.slideCount} 页 · ${_formatDate(cachedPpt.savedAt)} · ${_formatBytes(cachedPpt.bytes)}'
                               : (dateStr.isNotEmpty ? dateStr : '点击可抓取课件到本地'),
                           fontSize: 12,
                           color: colors.onSurfaceVariantSummary,
@@ -1629,8 +1621,9 @@ class _CoursewarePageState extends State<CoursewarePage> {
                 ],
               ),
               const SizedBox(height: 8),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.end,
+              Wrap(
+                alignment: WrapAlignment.end,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   if (act.hasReplay)
                     MiuixTextButton(
@@ -1651,9 +1644,9 @@ class _CoursewarePageState extends State<CoursewarePage> {
                       multiple ? (expanded ? '收起课件' : '展开课件') : '查看课件',
                       onPressed: open,
                     ),
-                    if (!isComplete)
+                    if (act.isLesson || !isComplete)
                       MiuixTextButton(
-                        '继续抓取',
+                        isComplete ? '检查更新' : '继续抓取',
                         onPressed: () => _crawlActivity(act),
                       ),
                     if (!multiple)
@@ -1702,7 +1695,11 @@ class _CoursewarePageState extends State<CoursewarePage> {
     );
   }
 
-  Widget _buildPptTile(BuildContext context, CachedPresentation ppt) {
+  Widget _buildPptTile(
+    BuildContext context,
+    CachedPresentation ppt, {
+    bool showId = false,
+  }) {
     final colors = MiuixTheme.of(context).colors;
 
     return Padding(
@@ -1719,7 +1716,9 @@ class _CoursewarePageState extends State<CoursewarePage> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     MiuixText(
-                      ppt.displayTitle,
+                      showId
+                          ? '${ppt.displayTitle} · ${ppt.presentationId}'
+                          : ppt.displayTitle,
                       fontSize: 15,
                       fontWeight: FontWeight.bold,
                       maxLines: 2,

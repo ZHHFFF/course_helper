@@ -9,6 +9,7 @@ on:
       - makisekurisu
       - fix/rainclassroom-publication-timing
       - fix/cx-upload-rainclassroom-copy
+      - fix/all-lesson-ppts-fast-pdf
   workflow_dispatch:
 
 env:

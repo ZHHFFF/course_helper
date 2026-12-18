@@ -87,6 +87,9 @@ class RCActivity {
         }
       }
     }
+    if (type == 14 && (coursewareId.isEmpty || coursewareId == 'null')) {
+      coursewareId = (json['lesson_id'] ?? json['lessonId'] ?? '').toString().trim();
+    }
     if (coursewareId.isEmpty || coursewareId == 'null') {
       coursewareId = id;
     }
@@ -233,9 +236,8 @@ class RCActivity {
       if (list is! List) return;
       for (final item in list) {
         if (item is Map) {
-          addValid(item['id']);
-          addValid(item['presentation_id']);
-          addValid(item['presentationId']);
+          // 资源记录本身的 id 不一定是课件 id。
+          addValid(item['presentation_id'] ?? item['presentationId'] ?? item['id']);
         } else {
           addValid(item);
         }

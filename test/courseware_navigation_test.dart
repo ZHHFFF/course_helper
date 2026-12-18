@@ -2,6 +2,9 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:course_helper/api/api_service.dart';
+import 'package:course_helper/api/rc_crawler.dart';
+import 'package:course_helper/session/account.dart';
+import 'package:dio/dio.dart';
 import 'package:course_helper/cache/cached_image.dart';
 import 'package:image/image.dart' as img;
 
@@ -18,6 +21,25 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'support/classroom_test_env.dart';
 import 'support/json_http_adapter.dart';
+
+class _Images implements HttpClientAdapter {
+  final urls = <String>[];
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) async {
+    urls.add(options.path);
+    return ResponseBody.fromBytes(
+      img.encodePng(img.Image(width: 100, height: 75)),
+      200,
+    );
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
 
 const _cachedPpt = {
   'title': '导航课件',
@@ -98,6 +120,160 @@ void main() {
     ThemeSetting.mode.value = ThemeMode.system;
     ThemeSetting.blurEnabled.value = true;
     await env.dispose();
+  });
+
+  for (final scenario in ['零缓存', '部分失败重试', '已有首份检查更新']) {
+    testWidgets('底栏抓取同名课件并分别导出 · $scenario', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(480, 1100));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      AccountManager.setCurrentSessionTemp('mock-student');
+      final images = _Images();
+      final old = SlideImageStore.debugSwapAdapter(images);
+      addTearDown(() => SlideImageStore.debugSwapAdapter(old));
+      final requests = <String>[];
+      final shared = <String>[];
+      final partial = scenario == '部分失败重试';
+      var onlyA = scenario == '已有首份检查更新';
+      var rejectB = partial;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('dev.fluttercommunity.plus/share'),
+        (call) async {
+          shared.add((call.arguments['paths'] as List).single as String);
+          return 'success';
+        },
+      );
+      ApiService.debugSetHttpClientAdapter(
+        JsonHttpAdapter((options) async {
+          final path = options.uri.path;
+          Object data = [];
+          if (path.endsWith('/learning_list/')) {
+            data = [
+              {
+                'course_id': 'course',
+                'classroom_id': 'class',
+                'course_name': '零缓存课程',
+              },
+            ];
+          } else if (path.endsWith('/logs/learn/class')) {
+            data = [
+              {
+                'id': 'log',
+                'type': 14,
+                'title': '第七讲',
+                'lesson_id': 'lesson',
+                'presentations': [
+                  {'id': 'resource', 'presentation_id': 'A'},
+                ],
+              },
+            ];
+          } else if (path.endsWith('/lesson/checkin')) {
+            data = {};
+          } else if (path.endsWith('/lesson-summary/student')) {
+            data = {
+              'presentations': [
+                {'id': 'A'},
+                {'id': 'other', 'lesson_id': 'wrong'},
+              ],
+            };
+          } else if (path.endsWith('/lessonafter/lesson/presentation')) {
+            data = [
+              if (!onlyA) {'presentation_id': 'B'},
+              {'id': 'A'},
+            ];
+          } else if (path.endsWith('/student/lesson-info')) {
+            data = {
+              'presentation_list': [
+                if (!onlyA) {'id': 'B'},
+              ],
+            };
+          } else if (path.endsWith('/presentation/fetch')) {
+            final id = options.uri.queryParameters['presentation_id']!;
+            requests.add(id);
+            if (id == 'B' && rejectB) return {'code': 403};
+            data = {
+              ..._cachedPpt,
+              'title': '同名课件',
+              'slides': [
+                for (int i = 0; i < (id == 'A' ? 1 : 2); i++)
+                  {'index': i, 'cover': 'https://mock.invalid/$id/$i.png'},
+              ],
+            };
+          }
+          return {'code': 0, 'data': data};
+        }),
+      );
+      await _mountCourseware(tester);
+      await tester.tap(find.text('零缓存课程'));
+      await _waitFor(tester, find.text('抓取课件'));
+      await tester.tap(find.text('抓取课件'));
+      if (onlyA) {
+        await _waitFor(tester, find.text('检查更新'));
+        expect(requests, ['A']);
+        onlyA = false;
+        await tester.tap(find.text('检查更新'));
+        await tester.pump();
+      }
+      if (partial) {
+        await _waitFor(tester, find.text('继续抓取'));
+        expect(find.text('查看课件'), findsOneWidget);
+        expect(requests, ['A', 'B']);
+        rejectB = false;
+        await tester.tap(find.text('继续抓取'));
+      }
+      await _waitFor(tester, find.text('展开课件'));
+      expect(find.text('2 份课件 · 2 份完整'), findsOneWidget);
+      expect(requests, ['A', 'B', if (partial) 'B']);
+      expect(images.urls, hasLength(3));
+      await tester.tap(find.text('展开课件'));
+      await tester.pumpAndSettle();
+      for (final id in ['A', 'B']) {
+        await tester.tap(find.text('同名课件 · $id'));
+        await _waitFor(tester, find.byType(CoursewareViewer));
+        await flushClassroomTasks(tester);
+        final viewer = tester.widget<CoursewareViewer>(
+          find.byType(CoursewareViewer),
+        );
+        expect((viewer.lessonId, viewer.presentationId), ('lesson', id));
+        await tester.tap(find.byIcon(Icons.picture_as_pdf_outlined));
+        final count = id == 'A' ? 1 : 2;
+        for (var i = 0; i < 55 && shared.length < count; i++) {
+          await flushClassroomTasks(tester);
+        }
+        expect(shared, hasLength(count));
+        final pdf = latin1.decode(File(shared.last).readAsBytesSync());
+        expect(RegExp(r'/Type\s*/Page\b').allMatches(pdf), hasLength(count));
+        await tester.tap(find.byIcon(Icons.arrow_back_ios_new));
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(find.text('检查更新'));
+      await tester.pump();
+      await _waitFor(tester, find.text('检查更新'));
+      expect(requests, ['A', 'B', if (partial) 'B']);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await flushClassroomTasks(tester);
+    });
+  }
+
+  test('切换账号后不继续读取另一账号的课堂', () async {
+    AccountManager.setCurrentSessionTemp('one');
+    final owners = <Object?>[];
+    ApiService.debugSetHttpClientAdapter(
+      JsonHttpAdapter((options) async {
+        owners.add(options.extra['userId']);
+        AccountManager.setCurrentSessionTemp('two');
+        return {'code': 0, 'data': {}};
+      }),
+    );
+    await expectLater(
+      RCCrawler.crawlLessonPresentations(
+        lessonId: 'L',
+        classroomId: 'C',
+        courseId: 'course',
+        courseName: '课',
+      ),
+      throwsStateError,
+    );
+    expect(owners, ['one']);
   });
 
   testWidgets('课件入口按课堂展开并只导出当前课件，缺页拒绝导出', (tester) async {

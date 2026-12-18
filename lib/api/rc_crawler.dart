@@ -14,19 +14,20 @@ import '../utils/app_logger.dart';
 import 'api_service.dart';
 import 'course.dart';
 
+/// 以课件 ID 统计下载结果，缺图或无元数据都需要重试。
+class LessonDownload {
+  const LessonDownload(this.complete, this.failed);
+
+  final Set<String> complete;
+  final Set<String> failed;
+}
+
 /// 雨课堂爬虫模块
 ///
 /// 核心参考：
 /// - Ajax's Blog: 雨课堂全量活动 `/v2/api/web/logs/learn/{classroom_id}`
 /// - 结课归档接口 `/v2/api/web/classroom_archive` 与 Web 课程 `/v2/api/web/courses/list?identity=2`
 /// - 课堂回放与全量课件 PPT 元数据拉取
-class IncompletePresentationException implements Exception {
-  const IncompletePresentationException();
-
-  @override
-  String toString() => '课件图片未完整下载，已下载部分已保留；再次抓取可补齐';
-}
-
 class RCCrawler {
   static const String _tag = 'RCCrawler';
 
@@ -255,7 +256,7 @@ class RCCrawler {
   ///    - 实时课堂 WebSocket 握手
   ///    - 课件资料卡片接口 (`/v2/api/web/cards/detlist`)
   /// 4. 保存元数据并等待所有投影片图片落盘；缺图时保留元数据供下次补抓。
-  static Future<Presentation?> crawlLessonPresentation({
+  static Future<LessonDownload> crawlLessonPresentations({
     required String lessonId,
     required String courseId,
     required String courseName,
@@ -265,43 +266,69 @@ class RCCrawler {
     RCActivity? activity,
     User? user,
   }) async {
-    final effectiveClassroomId = (classroomId != null && classroomId.trim().isNotEmpty)
+    final effectiveClassroomId =
+        (classroomId != null && classroomId.trim().isNotEmpty)
         ? classroomId.trim()
         : (activity?.classroomId ?? '').trim();
 
     final candidatePresIds = <String>{};
-    if (presentationId != null && presentationId.trim().isNotEmpty) {
-      candidatePresIds.add(presentationId.trim());
-    }
-    if (presentationIds != null) {
-      for (final id in presentationIds) {
-        if (id.trim().isNotEmpty) candidatePresIds.add(id.trim());
-      }
-    }
-    if (activity != null) {
-      for (final id in activity.presentationIds) {
-        if (id.trim().isNotEmpty) candidatePresIds.add(id.trim());
+    final complete = <String>{};
+    final failed = <String>{};
+    final session = AccountManager.currentSessionId;
+    final server = PlatformManager().currentServer;
+    final platform = PlatformManager().currentPlatform;
+    final owner = user ?? AccountManager.currentUser;
+    final api = RCCourseApi(owner);
+    void checkSession() {
+      if (session != AccountManager.currentSessionId ||
+          platform != PlatformManager().currentPlatform ||
+          server != PlatformManager().currentServer) {
+        throw StateError('账号或服务器已切换，抓取已停止');
       }
     }
 
-    // 0. 只有元数据和每页图片都齐全时，才可以直接命中本地缓存。
-    Presentation? incompleteCached;
-    for (final pid in candidatePresIds) {
-      final cached = await PptCache.load(lessonId, pid);
-      if (cached != null && cached.slides.isNotEmpty) {
-        if (await SlideImageStore.hasAllSlides(lessonId, cached.slides)) {
-          AppLogger.i(_tag, '命中完整本地课件缓存：$pid (${cached.slides.length} 页)');
-          return cached;
+    void collect(dynamic items) {
+      if (items is! List) return;
+      for (final item in items) {
+        if (item is Map) {
+          final lesson = item['lesson_id'] ?? item['lessonId'];
+          if (lesson != null && lesson.toString() != lessonId) continue;
         }
-        incompleteCached ??= cached;
+        final raw = item is Map
+            ? item['presentation_id'] ?? item['presentationId'] ?? item['id']
+            : item;
+        if (raw is! String && raw is! int) continue;
+        final id = raw.toString().trim();
+        if (!const {'', '0', 'null', 'undefined'}.contains(id)) {
+          candidatePresIds.add(id);
+        }
       }
     }
 
-    final api = RCCourseApi(user);
+    collect([
+      presentationId,
+      ...?presentationIds,
+      ...?activity?.presentationIds,
+    ]);
+
+    // 单独读取已知课件时保留离线命中。课堂抓取必须先收集所有来源。
+    if (activity == null && candidatePresIds.length == 1) {
+      final pid = candidatePresIds.single;
+      final cached = await PptCache.load(lessonId, pid);
+      if (cached != null &&
+          cached.slides.isNotEmpty &&
+          await SlideImageStore.hasAllSlides(lessonId, cached.slides)) {
+        return LessonDownload({pid}, failed);
+      }
+      checkSession();
+    }
 
     // 1. 签到进课堂（宽容处理，携带 classroomId，避免 set-auth 断言崩溃）
     try {
-      final checkInRes = await api.checkIn(lessonId, classroomId: effectiveClassroomId);
+      final checkInRes = await api.checkIn(
+        lessonId,
+        classroomId: effectiveClassroomId,
+      );
       if (checkInRes != 0 && api.bearerToken == null) {
         AppLogger.d(_tag, '历史课堂签到返回 code=$checkInRes，进入多路探测链路');
       }
@@ -309,65 +336,37 @@ class RCCrawler {
       AppLogger.d(_tag, '签到异常（历史课堂忽略）：$e');
     }
 
-    // 2. 多路探测 presentationId 与课件数据
-    // 链路 A：通过 /api/v3/lesson-summary/student 探测
-    Map<String, dynamic>? summaryData;
-    try {
-      summaryData = await api.getLessonSummary(lessonId);
-      if (summaryData != null) {
-        final presentations = summaryData['presentations'];
-        if (presentations is List) {
-          for (final p in presentations) {
-            if (p is Map && p['id'] != null) {
-              final pid = p['id'].toString().trim();
-              if (pid.isNotEmpty) candidatePresIds.add(pid);
-            }
-          }
-        }
+    // 不同来源可能只列出部分课件，按首次出现的顺序合并。
+    Future<void> discover(
+      Future<Map<String, dynamic>?> Function() fetch,
+    ) async {
+      checkSession();
+      try {
+        final data = await fetch();
+        if (data == null) return;
+        final id = data['lesson_id'] ?? data['lessonId'];
+        if (id != null && id.toString() != lessonId) return;
+        collect(data['presentations']);
+        collect(data['presentation_list']);
+        collect([data['presentation'], data['presentation_id']]);
+      } catch (e) {
+        AppLogger.d(_tag, '课堂课件列表读取失败: $e');
       }
-    } catch (e) {
-      AppLogger.d(_tag, 'lesson-summary 探测失败: $e');
     }
 
-    // 链路 B：通过 Web 端 /v2/api/web/lessonafter/{lessonId}/presentation 探测
-    if (candidatePresIds.isEmpty && effectiveClassroomId.isNotEmpty) {
+    await discover(() => api.getLessonSummary(lessonId));
+    if (effectiveClassroomId.isNotEmpty) {
+      checkSession();
       try {
-        final webPresList = await api.getLessonAfterPresentations(lessonId, effectiveClassroomId);
-        if (webPresList != null && webPresList.isNotEmpty) {
-          for (final p in webPresList) {
-            final pid = (p['id'] ?? p['presentation_id'])?.toString().trim();
-            if (pid != null && pid.isNotEmpty) candidatePresIds.add(pid);
-          }
-        }
+        collect(
+          await api.getLessonAfterPresentations(lessonId, effectiveClassroomId),
+        );
       } catch (e) {
         AppLogger.d(_tag, 'lessonafter presentation 探测失败: $e');
       }
     }
-
-    // 链路 C：通过 /api/v3/classroom-report/student/lesson-info 探测
-    if (candidatePresIds.isEmpty) {
-      try {
-        final reportData = await api.getClassroomReportLessonInfo(lessonId);
-        if (reportData != null) {
-          final presentations = reportData['presentations'] ?? reportData['presentation_list'];
-          if (presentations is List) {
-            for (final p in presentations) {
-              if (p is Map && p['id'] != null) {
-                final pid = p['id'].toString().trim();
-                if (pid.isNotEmpty) candidatePresIds.add(pid);
-              }
-            }
-          }
-          final singlePres = reportData['presentation'];
-          if (singlePres is Map && singlePres['id'] != null) {
-            final pid = singlePres['id'].toString().trim();
-            if (pid.isNotEmpty) candidatePresIds.add(pid);
-          }
-        }
-      } catch (e) {
-        AppLogger.d(_tag, 'classroom-report 探测失败: $e');
-      }
-    }
+    await discover(() => api.getClassroomReportLessonInfo(lessonId));
+    checkSession();
 
     // 链路 D：在线实时课堂 WebSocket 握手探测（仅在有 lessonToken 时尝试）
     final lessonToken = api.lessonTokenFor(lessonId);
@@ -378,12 +377,14 @@ class RCCrawler {
             ? 'wss://www.yuketang.cn/wsapp/'
             : 'wss://$currentServerName.yuketang.cn/wsapp/';
 
-        final ws = await WebSocket.connect(wsUrl).timeout(const Duration(seconds: 4));
+        final ws = await WebSocket.connect(
+          wsUrl,
+        ).timeout(const Duration(seconds: 4));
         final completer = Completer<void>();
 
         final helloData = {
           "op": "hello",
-          "userid": user?.uid ?? AccountManager.currentSessionId,
+          "userid": owner?.uid ?? session,
           "role": "student",
           "auth": lessonToken,
           "lessonid": lessonId,
@@ -406,14 +407,19 @@ class RCCrawler {
                   }
                 }
               }
-              if (candidatePresIds.isNotEmpty || data['op'] == 'hello' || data['message'] == 'lesson finished') {
+              if (candidatePresIds.isNotEmpty ||
+                  data['op'] == 'hello' ||
+                  data['message'] == 'lesson finished') {
                 if (!completer.isCompleted) completer.complete();
               }
             }
           } catch (_) {}
         });
 
-        await completer.future.timeout(const Duration(seconds: 3), onTimeout: () {});
+        await completer.future.timeout(
+          const Duration(seconds: 3),
+          onTimeout: () {},
+        );
         await sub.cancel();
         await ws.close();
       } catch (e) {
@@ -426,59 +432,87 @@ class RCCrawler {
       candidatePresIds.add(lessonId);
     }
 
-    // 3. 拉取整份 PPT 元数据并落盘缓存
-    Presentation? firstPresentation;
+    // 每个 ID 独立验证、下载、落盘。一个失败不影响同课堂的其他课件。
     for (final presId in candidatePresIds) {
+      checkSession();
       try {
-        Map<String, dynamic>? pptData;
-
-        // 尝试 1：/api/v3/lesson/presentation/fetch
-        pptData = await api.getPresentation(presId);
-
-        // 尝试 2：/api/v3/lesson-summary/student/presentation
-        if (pptData == null || (pptData['slides'] == null && pptData['presentation'] == null)) {
-          final summaryPres = await api.getLessonSummaryPresentation(presId, lessonId);
-          if (summaryPres != null && (summaryPres['slides'] != null || summaryPres['presentation'] != null)) {
-            pptData = summaryPres;
+        final pres = await PptCache.load(lessonId, presId);
+        if (pres != null && pres.slides.isNotEmpty) {
+          checkSession();
+          if (await SlideImageStore.ensureAllSlides(lessonId, pres.slides)) {
+            complete.add(presId);
+            continue;
           }
         }
 
-        // 尝试 3：/v2/api/web/lessonafter/presentation/{presentationId}
-        if ((pptData == null || (pptData['slides'] == null && pptData['presentation'] == null)) && effectiveClassroomId.isNotEmpty) {
-          final webPres = await api.getLessonAfterPresentationDetail(presId, effectiveClassroomId);
-          if (webPres != null && (webPres['slides'] != null || webPres['presentation'] != null || webPres['Slides'] != null)) {
-            pptData = webPres;
-          }
-        }
-
-        if (pptData != null) {
-          final pres = Presentation.fromJson(pptData);
-          if (pres.slides.isNotEmpty) {
-            await PptCache.save(
-              lessonId,
+        // 缓存图片链接可能过期，缺图时允许刷新本份元数据。
+        final sources = [
+          () => api.getPresentation(presId),
+          () => api.getLessonSummaryPresentation(presId, lessonId),
+          if (effectiveClassroomId.isNotEmpty)
+            () => api.getLessonAfterPresentationDetail(
               presId,
-              pptData,
-              courseId: courseId,
-              courseName: courseName,
-              verifyDisk: true,
-            );
-            firstPresentation ??= pres;
-            AppLogger.i(_tag, '已缓存 PPT 元数据: $presId (${pres.slides.length} 页)，等待图片补齐');
-            break;
+              effectiveClassroomId,
+            ),
+        ];
+        for (final fetch in sources) {
+          checkSession();
+          final data = await fetch();
+          if (data == null ||
+              Presentation.rawSlidesOf(data)?.isNotEmpty != true) {
+            continue;
           }
+          final returnedLesson = data['lesson_id'] ?? data['lessonId'];
+          if (returnedLesson != null && returnedLesson.toString() != lessonId) {
+            continue;
+          }
+          final parsed = Presentation.fromJson(data);
+          if (parsed.slides.isEmpty) continue;
+          checkSession();
+          await PptCache.save(
+            lessonId,
+            presId,
+            data,
+            courseId: courseId,
+            courseName: courseName,
+            verifyDisk: true,
+          );
+          checkSession();
+          if (await SlideImageStore.ensureAllSlides(lessonId, parsed.slides)) {
+            complete.add(presId);
+          }
+          break;
         }
       } catch (e) {
         AppLogger.w(_tag, '拉取课件 presentation $presId 失败：$e');
       }
+      if (!complete.contains(presId)) failed.add(presId);
     }
 
+    checkSession();
     // 4. 若为 Type 2 课件资料或仍为空，尝试拉取课件资料卡片 /v2/api/web/cards/detlist/{coursewareId}
-    if (firstPresentation == null && effectiveClassroomId.isNotEmpty) {
+    if (complete.isEmpty &&
+        effectiveClassroomId.isNotEmpty &&
+        (activity?.isCourseware == true ||
+            candidatePresIds.singleOrNull == lessonId)) {
       try {
-        final cardData = await api.getCardsDetList(lessonId, effectiveClassroomId);
+        final cardData = await api.getCardsDetList(
+          lessonId,
+          effectiveClassroomId,
+        );
         if (cardData != null) {
-          final title = (cardData['Title'] ?? cardData['title'] ?? activity?.title ?? courseName).toString();
-          final rawSlides = cardData['Slides'] ?? cardData['slides'] ?? cardData['Cards'] ?? cardData['cards'] ?? cardData['det_list'];
+          final title =
+              (cardData['Title'] ??
+                      cardData['title'] ??
+                      activity?.title ??
+                      courseName)
+                  .toString();
+          final rawSlides =
+              cardData['Slides'] ??
+              cardData['slides'] ??
+              cardData['Cards'] ??
+              cardData['cards'] ??
+              cardData['det_list'];
           if (rawSlides is List && rawSlides.isNotEmpty) {
             final List<Map<String, dynamic>> slides = [];
             for (var i = 0; i < rawSlides.length; i++) {
@@ -487,7 +521,13 @@ class RCCrawler {
                 slides.add({
                   'id': (item['id'] ?? item['Index'] ?? i + 1).toString(),
                   'index': i + 1,
-                  'cover': (item['Cover'] ?? item['cover'] ?? item['url'] ?? item['image'] ?? '').toString(),
+                  'cover':
+                      (item['Cover'] ??
+                              item['cover'] ??
+                              item['url'] ??
+                              item['image'] ??
+                              '')
+                          .toString(),
                   'shapes': const [],
                   'note': (item['text'] ?? item['desc'] ?? '').toString(),
                 });
@@ -501,6 +541,7 @@ class RCCrawler {
                 'version': '1.0',
                 'slides': slides,
               };
+              checkSession();
               await PptCache.save(
                 lessonId,
                 lessonId,
@@ -510,8 +551,18 @@ class RCCrawler {
                 verifyDisk: true,
               );
               final pres = Presentation.fromJson(constructed);
-              firstPresentation = pres;
-              AppLogger.i(_tag, '已缓存课件资料卡片元数据: $lessonId (${pres.slides.length} 页)，等待图片补齐');
+              checkSession();
+              if (await SlideImageStore.ensureAllSlides(
+                lessonId,
+                pres.slides,
+              )) {
+                complete.add(lessonId);
+                failed.remove(lessonId);
+              }
+              AppLogger.i(
+                _tag,
+                '已缓存课件资料卡片元数据: $lessonId (${pres.slides.length} 页)，等待图片补齐',
+              );
             }
           }
         }
@@ -520,12 +571,7 @@ class RCCrawler {
       }
     }
 
-    final presentation = firstPresentation ?? incompleteCached;
-    if (presentation == null) return null;
-    if (await SlideImageStore.ensureAllSlides(lessonId, presentation.slides)) {
-      AppLogger.i(_tag, '课件元数据与图片均已缓存：$lessonId (${presentation.slides.length} 页)');
-      return presentation;
-    }
-    throw const IncompletePresentationException();
+    checkSession();
+    return LessonDownload(complete, failed);
   }
 }

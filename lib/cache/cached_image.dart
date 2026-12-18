@@ -60,6 +60,13 @@ class SlideImageStore {
     ),
   );
 
+  @visibleForTesting
+  static HttpClientAdapter debugSwapAdapter(HttpClientAdapter adapter) {
+    final previous = _dio.httpClientAdapter;
+    _dio.httpClientAdapter = adapter;
+    return previous;
+  }
+
   static Future<Directory> imageDir(
     String lessonId, {
     bool create = true,
@@ -284,6 +291,31 @@ class SlideImageStore {
   /// 而落盘文件名就是 `<digest>.bin` —— 所以这个推导必须是公开的，
   /// 不能各写一份（写歪了就变成「明明缓存了却显示不出来」）。
   static String digestOf(String url) => _digest(url);
+
+  /// 只查本地，按缓存键去重并限制同时解码的图片数。调用方必须核对页数。
+  static Future<List<String>> cachedPagePaths(
+    String lessonId,
+    List<String> pages,
+  ) async {
+    final urls = <String, String>{
+      for (final url in pages)
+        if (url.isNotEmpty) _digest(url): url,
+    };
+    final paths = <String, String>{};
+    final entries = urls.entries.toList();
+    for (var i = 0; i < entries.length; i += 4) {
+      await Future.wait(
+        entries.skip(i).take(4).map((entry) async {
+          final file = await existing(lessonId, entry.value);
+          if (file != null) paths[entry.key] = file.path;
+        }),
+      );
+    }
+    return [
+      for (final url in pages)
+        if (url.isNotEmpty) ?paths[_digest(url)],
+    ];
+  }
 
   /// 历史课件的离线完整性：每页都要有图片地址，且共享资源已落盘。
   static Future<bool> hasAllSlides(

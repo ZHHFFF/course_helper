@@ -43,11 +43,11 @@ import '../utils/keep_alive_service.dart';
 import '../utils/network_error.dart';
 import '../utils/problem_publish.dart';
 import '../utils/rc_problem_timing.dart';
-import '../utils/ppt_exporter.dart';
 import 'widget/answer_search_dialog.dart';
 import 'widget/suggested_answer_card.dart';
 import 'widget/courseware_question_discovery_card.dart';
 import 'widget/classroom_timeline_card.dart';
+import 'widget/ppt_export_progress_dialog.dart';
 import '../setting/theme_setting.dart';
 
 // [/新增]
@@ -3477,30 +3477,6 @@ class _PresentationPageState extends State<PresentationPage>
 
   // ==================== [新增] 导出整份 PPT 为 PDF ====================
 
-  /// 当前 PPT 的所有幻灯片图片地址（去重、保序）
-  List<String> _allSlideImageUrls() {
-    final urls = <String>[];
-    final seen = <String>{};
-    for (final slide in _slideModels) {
-      final url =
-          (slide.coverAlt.trim().isNotEmpty ? slide.coverAlt : slide.cover)
-              .trim();
-      if (url.isEmpty || !seen.add(url)) continue;
-      urls.add(url);
-    }
-    return urls;
-  }
-
-  /// 还有几张没缓存（只查磁盘，不触发下载）
-  Future<int> _missingSlideCount(List<String> urls) async {
-    var missing = 0;
-    for (final url in urls) {
-      final hit = await SlideImageStore.existing(widget.lessonId, url);
-      if (hit == null) missing++;
-    }
-    return missing;
-  }
-
   void _toast(String msg) {
     if (!mounted) return;
     _snackbarHost.showSnackbar(msg);
@@ -3532,46 +3508,27 @@ class _PresentationPageState extends State<PresentationPage>
     // [防呆] 必须整份课件都缓存完才能导，否则会生成残缺 PDF。
     // 实测 bug：第二次进课堂时缓存还没开始下，导出只拿到 1/42 页。
     final pageUrls = SlideScanner.exportPageUrlsOf(_slideModels);
-    final urls = _allSlideImageUrls();
-    final missing =
-        await _missingSlideCount(urls) +
-        pageUrls.where((url) => url.isEmpty).length;
-    if (!mounted || _isExporting) return;
-    if (missing > 0) {
-      final p = SlideImagePrefetcher.progress.value;
-      AppLogger.w('导出PDF', '拒绝导出：缓存未完成 ${p.label}（缺 $missing 张）');
-      _toast('课件还在缓存中（${p.label}），等缓存完成再转 PDF');
-      return;
-    }
-
     setState(() => _isExporting = true);
-
     try {
-      // 1. 每份资源只查一次磁盘，再按原始 slide 序列映射到 PDF 页。
-      final pathByUrl = <String, String>{};
-      for (final url in urls) {
-        final file = await SlideImageStore.existing(widget.lessonId, url);
-        if (file != null) pathByUrl[url] = file.path;
-      }
-      final paths = <String>[
-        for (final url in pageUrls)
-          if (pathByUrl[url] != null) pathByUrl[url]!,
-      ];
-
-      // 2. 最终完整性校验：拿到的必须一页不少
+      final paths = await SlideImageStore.cachedPagePaths(
+        widget.lessonId,
+        pageUrls,
+      );
+      if (!mounted) return;
       if (paths.length != pageUrls.length) {
-        AppLogger.w('导出PDF', '完整性校验失败：${paths.length}/${pageUrls.length}');
-        _toast('课件缓存发生变化（${paths.length}/${pageUrls.length}），请等缓存完成');
+        final p = SlideImagePrefetcher.progress.value;
+        _toast('课件还在缓存中（${p.label}），等缓存完成再转 PDF');
         return;
       }
-      AppLogger.i('导出PDF', '完整性校验通过：${paths.length}/${pageUrls.length}');
 
       if (paths.isEmpty) {
         throw Exception('没有取到任何幻灯片图片');
       }
 
       // 2. 后台 isolate 合成
-      final result = await PptExporter.build(paths);
+      if (!mounted) return;
+      final result = await buildPptWithProgressDialog(context, paths);
+      if (!mounted) return;
       if (!result.ok || result.bytes == null) {
         throw Exception(result.error ?? '生成 PDF 失败');
       }
