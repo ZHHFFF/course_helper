@@ -1,0 +1,65 @@
+name: Publish verified test105 APK
+
+on:
+  push:
+    branches: [release/test105]
+
+# Publishing this verified build is explicitly authorized by the repository owner.
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ZHHFFF/course_helper
+      RELEASE_TAG: test-apk-rainclassroom-test105
+      APK_NAME: course-helper-1.2.3-test105-c9fc2c4-arm64.apk
+    steps:
+      - name: Download and verify the existing signed APK
+        run: |
+          set -euo pipefail
+          mkdir -p artifact
+          gh run download 50204235317 --repo "$GH_REPO" \
+            --name "$APK_NAME" --dir artifact
+          # Verify the exact bytes already inspected for package, ABI and signature.
+          printf '%s  %s\n' \
+            '9e0f52e766762a447e515cdd86b4aa89a65248cbf58d0f995978772b9644cc49' \
+            "artifact/$APK_NAME" | sha256sum --check
+
+      - name: Prepare release notes
+        run: |
+          cat > release-notes.md <<'NOTES'
+          ## 更新内容
+
+          - 从底栏「课件 → 对应课程」进入课堂，点「抓取课件」。已有第一份就点「检查更新」，缺图或部分失败可点「继续抓取」。成功的课件会单独保留。
+          - 点「展开课件」选择一份，右上角 PDF 仅导出当前课件。同名课件显示 ID。可用课件以账号能访问的课堂记录为准。
+          - 实时演示和离线查看都使用新版 PDF 导出及进度提示。保留重复页和页序，缺页拒绝导出。
+
+          ## 安装与验证
+
+          - Android 7.0 及以上，arm64-v8a，com.anerycoft.coursehelper，versionCode 6105。
+          - 与上一版使用相同签名证书。未做真机升级或真实课堂验证。
+          - 本地全量 695 项通过、7 项跳过。Linux Flutter 测试中，21 页混合素材合成耗时中位数缩短约 35%–39%。纯 JPEG 小样本未提速，实际耗时取决于设备和素材。
+          - [主分支构建 #105](https://github.com/ZHHFFF/course_helper/actions/runs/50204235317)，源码 c9fc2c4901556ce6985930b1b2116ea2d9bf1f87
+          - APK SHA-256 9e0f52e766762a447e515cdd86b4aa89a65248cbf58d0f995978772b9644cc49
+          NOTES
+
+      - name: Upload verified APK to a draft release
+        run: |
+          set -euo pipefail
+          # Keep the release hidden until the verified APK upload is complete.
+          gh release create "$RELEASE_TAG" "artifact/$APK_NAME" \
+            --repo "$GH_REPO" \
+            --target c9fc2c4901556ce6985930b1b2116ea2d9bf1f87 \
+            --title "课堂多课件抓取与 PDF 导出优化 1.2.3-test105" \
+            --notes-file release-notes.md --draft --prerelease
+
+      - name: Publish completed release
+        run: |
+          set -euo pipefail
+          gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --draft=false --latest=false
+          gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json url,tagName,isDraft,isPrerelease,assets
