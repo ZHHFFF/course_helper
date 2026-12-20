@@ -404,7 +404,12 @@ void main() {
       }
       await tester.tap(find.byIcon(Icons.picture_as_pdf_outlined));
       if (id == 'C') {
-        await _waitFor(tester, find.textContaining('页无法获取'));
+        final missing = find.textContaining('页无法获取');
+        for (var i = 0; i < 60 && missing.evaluate().isEmpty; i++) {
+          await flushClassroomTasks(tester);
+          await tester.pump(const Duration(milliseconds: 30));
+        }
+        expect(missing, findsOneWidget);
         expect(shared, hasLength(2));
       } else {
         final pages = id == 'A' ? 1 : 2;

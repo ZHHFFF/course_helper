@@ -1141,6 +1141,7 @@ class _CoursewarePageState extends State<CoursewarePage> {
           lessonId: ppt.lessonId,
           presentationId: ppt.presentationId,
           title: ppt.displayTitle,
+          onMessage: _toast,
           cacheLessonId: activity?.coursewareId.isNotEmpty == true
               ? activity!.coursewareId
               : ppt.lessonId,

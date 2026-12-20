@@ -38,6 +38,7 @@ class CoursewareViewer extends StatefulWidget {
     required this.topInset,
     this.cacheLessonId,
     this.prepare,
+    this.onMessage,
   });
 
   /// 缓存目录身份（`lessons/<lessonId>/`）
@@ -46,6 +47,7 @@ class CoursewareViewer extends StatefulWidget {
   final String presentationId;
   final String? cacheLessonId;
   final Future<void> Function(bool refresh)? prepare;
+  final ValueChanged<String>? onMessage;
 
   /// 导出 PDF 时的文件名主体
   final String title;
@@ -169,6 +171,10 @@ class CoursewareViewerState extends State<CoursewareViewer> {
 
   void _toast(String message) {
     if (!mounted) return;
+    if (widget.onMessage case final messageHandler?) {
+      messageHandler(message);
+      return;
+    }
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(message), duration: const Duration(seconds: 3)),
     );
@@ -413,6 +419,7 @@ class CoursewareViewerState extends State<CoursewareViewer> {
     try {
       var data = presentation;
       if (widget.prepare != null &&
+          _loadIssue == null &&
           (!data.hasEverySlide ||
               !await SlideImageStore.hasAllSlides(
                 _imageLessonId,
