@@ -86,6 +86,7 @@ class CoursewareViewerState extends State<CoursewareViewer> {
       if (widget.prepare == null ||
           (!refresh &&
               local != null &&
+              local.hasEverySlide &&
               await SlideImageStore.hasAllSlides(
                 _imageLessonId,
                 local.slides,
@@ -412,7 +413,11 @@ class CoursewareViewerState extends State<CoursewareViewer> {
     try {
       var data = presentation;
       if (widget.prepare != null &&
-          !await SlideImageStore.hasAllSlides(_imageLessonId, data.slides)) {
+          (!data.hasEverySlide ||
+              !await SlideImageStore.hasAllSlides(
+                _imageLessonId,
+                data.slides,
+              ))) {
         final repaired = await _load();
         if (repaired != null) {
           data = repaired;
@@ -420,6 +425,9 @@ class CoursewareViewerState extends State<CoursewareViewer> {
         }
       }
       if (!mounted) return;
+      if (!data.hasEverySlide) {
+        throw const FormatException('课件页数不完整，请重新加载后再导出');
+      }
       await exportAndShareCoursewarePdf(context, widget.title, [
         for (final url in SlideScanner.exportPageUrlsOf(data.slides))
           (_imageLessonId, url),

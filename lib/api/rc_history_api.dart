@@ -14,6 +14,22 @@ enum HistoryIssue {
 
   const HistoryIssue(this.message);
   final String message;
+
+  static HistoryIssue prefer(HistoryIssue? previous, HistoryIssue next) {
+    const priority = [
+      missing,
+      server,
+      invalid,
+      offline,
+      images,
+      forbidden,
+      login,
+    ];
+    return previous == null ||
+            priority.indexOf(next) > priority.indexOf(previous)
+        ? next
+        : previous;
+  }
 }
 
 class HistoryException implements Exception {

@@ -266,6 +266,38 @@ void main() {
     expect(images.requests, hasLength(2));
   });
 
+  test('仅返回部分页时可保留已访问的页面，但重启后仍判定未完整', () async {
+    var full = false;
+    ApiService.debugSetHttpClientAdapter(
+      JsonHttpAdapter((options) async {
+        switch (options.uri.path) {
+          case '/api/v3/classroom-report/student/detail':
+            return {
+              'data': {
+                'presentation': [
+                  {'id': 'A', 'title': '同名', 'totalCount': 2},
+                ],
+              },
+            };
+          case '/api/v3/lesson-summary/student/presentation':
+            final raw = _deck('A', 'fresh');
+            if (!full) (raw['slides'] as List).removeLast();
+            return {'data': raw};
+        }
+        return {'code': 404};
+      }),
+    );
+    final partial = await open();
+    expect(partial.pageCounts, {'A': 2});
+    expect(partial.failed, {'A'});
+    PptCache.clearMemory();
+    expect((await PptCache.load('lesson', 'A'))!.hasEverySlide, isFalse);
+    full = true;
+    expect((await open(only: 'A')).complete, {'A'});
+    expect(images.requests, hasLength(2));
+    expect((await PptCache.load('lesson', 'A'))!.hasEverySlide, isTrue);
+  });
+
   for (final (label, issue, payload) in [
     ('登录过期', HistoryIssue.login, {'errcode': 1001}),
     ('权限限制', HistoryIssue.forbidden, {'code': 403}),

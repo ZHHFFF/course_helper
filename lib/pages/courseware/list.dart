@@ -129,6 +129,7 @@ class _CoursewarePageState extends State<CoursewarePage> {
   _Stage _stage = _Stage.courseList;
 
   bool _loading = true;
+  HistoryIssue? _coursesIssue;
   List<_CourseEntry> _entries = [];
   final TextEditingController _searchController = TextEditingController();
   String _searchQuery = '';
@@ -284,7 +285,11 @@ class _CoursewarePageState extends State<CoursewarePage> {
 
   Future<void> _loadCourses() async {
     final token = ++_loadToken;
-    setState(() => _loading = true);
+    setState(() {
+      _loading = true;
+      _coursesIssue = null;
+    });
+    HistoryIssue? coursesIssue;
 
     try {
       // ① 本地：已缓存的课。这是「哪门课有课件」的唯一可靠来源，离线也能用。
@@ -309,7 +314,8 @@ class _CoursewarePageState extends State<CoursewarePage> {
               : await RCCourseApi.getAllCourses();
           remote = list ?? const [];
         } catch (e) {
-          AppLogger.w(_tag, '读取课程列表失败：$e');
+          coursesIssue = e is HistoryException ? e.issue : HistoryIssue.invalid;
+          AppLogger.w(_tag, '读取课程列表失败：${coursesIssue.name}');
         }
         if (!mounted || token != _loadToken) return;
 
@@ -446,6 +452,7 @@ class _CoursewarePageState extends State<CoursewarePage> {
 
       setState(() {
         _entries = [...pinned, ...unpinned];
+        _coursesIssue = coursesIssue;
         _loading = false;
       });
     } catch (e, st) {
@@ -595,6 +602,7 @@ class _CoursewarePageState extends State<CoursewarePage> {
     for (final ppt in all) {
       final data = await PptCache.load(ppt.lessonId, ppt.presentationId);
       if (data != null &&
+          data.hasEverySlide &&
           await SlideImageStore.hasAllSlides(ppt.lessonId, data.slides)) {
         complete.add(_presentationKey(ppt));
       }
@@ -940,12 +948,13 @@ class _CoursewarePageState extends State<CoursewarePage> {
         var lessonId = ppt.lessonId;
         var data = await PptCache.load(lessonId, ppt.presentationId);
         if (data == null ||
+            !data.hasEverySlide ||
             !await SlideImageStore.hasAllSlides(lessonId, data.slides)) {
           await _preparePresentation(ppt, activity, entry);
           lessonId = activity.coursewareId;
           data = await PptCache.load(lessonId, ppt.presentationId);
         }
-        if (data == null || data.slides.isEmpty) {
+        if (data == null || !data.hasEverySlide) {
           throw const HistoryException(HistoryIssue.invalid);
         }
         pages.addAll(
@@ -1145,6 +1154,17 @@ class _CoursewarePageState extends State<CoursewarePage> {
   Widget _buildCourseList(BuildContext context, EdgeInsets contentPadding) {
     if (_loading) return const Center(child: CircularProgressIndicator());
 
+    if (_coursesIssue case final issue? when _entries.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            MiuixText(issue.message),
+            MiuixTextButton('重新加载课程', onPressed: _loadCourses),
+          ],
+        ),
+      );
+    }
     if (_entries.isEmpty) {
       return _buildEmpty(
         context,

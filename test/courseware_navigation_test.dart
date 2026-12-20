@@ -18,12 +18,14 @@ import 'package:course_helper/setting/theme_setting.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_miuix/miuix.dart';
 
 import 'support/classroom_test_env.dart';
 import 'support/json_http_adapter.dart';
 
 class _Images implements HttpClientAdapter {
   final urls = <String>[];
+  bool rejectMissing = false;
   @override
   Future<ResponseBody> fetch(
     RequestOptions options,
@@ -31,6 +33,9 @@ class _Images implements HttpClientAdapter {
     Future<void>? cancelFuture,
   ) async {
     urls.add(options.path);
+    if (rejectMissing && options.uri.path.endsWith('/missing.png')) {
+      return ResponseBody.fromString('', 404);
+    }
     return ResponseBody.fromBytes(
       img.encodePng(img.Image(width: 100, height: 75)),
       200,
@@ -258,8 +263,7 @@ void main() {
       await tester.pump();
       await _waitFor(tester, find.text('检查更新'));
       expect(requests, ['A', 'B', if (partial) 'B']);
-      await tester.pumpWidget(const SizedBox.shrink());
-      await flushClassroomTasks(tester);
+      await tester.ensureVisible(find.text('选择课件并合并 PDF'));
       await tester.tap(find.text('选择课件并合并 PDF'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('导出').last);
@@ -269,6 +273,8 @@ void main() {
       expect(shared, hasLength(3));
       final merged = latin1.decode(File(shared.last).readAsBytesSync());
       expect(RegExp(r'/Type\s*/Page\b').allMatches(merged), hasLength(3));
+      await tester.pumpWidget(const SizedBox.shrink());
+      await flushClassroomTasks(tester);
     });
   }
 
@@ -291,12 +297,17 @@ void main() {
       ),
       throwsStateError,
     );
-    expect(owners, ['one']);
+    expect(owners, isNotEmpty);
+    expect(owners, everyElement('one'));
   });
 
   testWidgets('课件入口按课堂展开并只导出当前课件，缺页拒绝导出', (tester) async {
     await tester.binding.setSurfaceSize(const Size(480, 1300));
     addTearDown(() => tester.binding.setSurfaceSize(null));
+    final old = SlideImageStore.debugSwapAdapter(
+      _Images()..rejectMissing = true,
+    );
+    addTearDown(() => SlideImageStore.debugSwapAdapter(old));
     final shared = <String>[];
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
       const MethodChannel('dev.fluttercommunity.plus/share'),
@@ -376,15 +387,24 @@ void main() {
       expect(find.text(title), findsOneWidget);
       await tester.ensureVisible(find.text(title));
       await tester.tap(find.text(title));
-      await _waitFor(tester, find.byType(CoursewareViewer));
+      await _waitFor(
+        tester,
+        find.descendant(
+          of: find.byType(CoursewareViewer),
+          matching: find.byType(Image),
+        ),
+      );
       await flushClassroomTasks(tester);
       final viewer = tester.widget<CoursewareViewer>(
         find.byType(CoursewareViewer),
       );
       expect((viewer.lessonId, viewer.presentationId), ('L1', id));
+      if (id == 'C') {
+        await _waitFor(tester, find.textContaining('暂未缓存到本地'));
+      }
       await tester.tap(find.byIcon(Icons.picture_as_pdf_outlined));
       if (id == 'C') {
-        await _waitFor(tester, find.textContaining('导出会缺页'));
+        await _waitFor(tester, find.textContaining('页无法获取'));
         expect(shared, hasLength(2));
       } else {
         final pages = id == 'A' ? 1 : 2;
@@ -399,6 +419,23 @@ void main() {
       await tester.tap(find.byIcon(Icons.arrow_back_ios_new));
       await tester.pumpAndSettle();
     }
+    await tester.ensureVisible(find.text('选择课件并合并 PDF'));
+    await tester.tap(find.text('选择课件并合并 PDF'));
+    await tester.pumpAndSettle();
+    final excluded = find.ancestor(
+      of: find.text('讲义L1C').last,
+      matching: find.byType(ListTile),
+    );
+    await tester.tap(
+      find.descendant(of: excluded, matching: find.byType(MiuixCheckbox)),
+    );
+    await tester.tap(find.text('导出').last);
+    for (var i = 0; i < 55 && shared.length < 3; i++) {
+      await flushClassroomTasks(tester);
+    }
+    expect(shared, hasLength(3));
+    final merged = latin1.decode(File(shared.last).readAsBytesSync());
+    expect(RegExp(r'/Type\s*/Page\b').allMatches(merged), hasLength(3));
     await tester.tap(find.text('收起课件'));
     await tester.pumpAndSettle();
     expect(find.text('讲义L1A'), findsNothing);

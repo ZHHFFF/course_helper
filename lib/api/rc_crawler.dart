@@ -311,18 +311,17 @@ class RCCrawler {
     String? userId, {
     Map<String, String>? params,
   }) async {
-    try {
-      final api = RCHistoryApi('', userId ?? AccountManager.currentSessionId);
-      final data = await api.read(
-        path,
-        params: params,
-        refererPath: '/v2/web/index',
-      );
-      return extractCoursesList({'data': data});
-    } on HistoryException catch (e) {
-      AppLogger.d(_tag, '历史课程目录：${e.issue.name}');
-      return null;
-    }
+    final api = RCHistoryApi('', userId ?? AccountManager.currentSessionId);
+    final data = await api.read(
+      path,
+      params: params,
+      refererPath: '/v2/web/index',
+    );
+    final rows = data is Map
+        ? data['list'] ?? data['courses'] ?? data['classroom_list']
+        : data;
+    if (rows is! List) throw const HistoryException(HistoryIssue.invalid);
+    return extractCoursesList({'data': data});
   }
 
   /// 拉取指定班级/课程的教学活动与课件日志
@@ -416,7 +415,7 @@ class RCCrawler {
       if (session != AccountManager.currentSessionId ||
           platform != PlatformManager().currentPlatform ||
           server != PlatformManager().currentServer) {
-        throw const HistoryException(HistoryIssue.login);
+        throw StateError('账号或服务器已切换，历史请求已停止');
       }
     }
 
@@ -466,8 +465,9 @@ class RCCrawler {
           final count = int.tryParse(
             '${items['totalCount'] ?? items['slideCount']}',
           );
-          if (count != null && count > 0)
+          if (count != null && count > 0) {
             pageCounts.putIfAbsent(key, () => count);
+          }
         }
       } else if (items is String || items is int) {
         final id = items.toString().trim();
@@ -475,24 +475,6 @@ class RCCrawler {
           titles.putIfAbsent(id, () => '');
         }
       }
-    }
-
-    // Prefer explicit authentication and transport failures to ambiguous
-    // legacy-endpoint 404s when every alternative failed.
-    HistoryIssue prioritize(HistoryIssue? previous, HistoryIssue next) {
-      const priority = [
-        HistoryIssue.missing,
-        HistoryIssue.server,
-        HistoryIssue.invalid,
-        HistoryIssue.offline,
-        HistoryIssue.images,
-        HistoryIssue.forbidden,
-        HistoryIssue.login,
-      ];
-      return previous == null ||
-              priority.indexOf(next) > priority.indexOf(previous)
-          ? next
-          : previous;
     }
 
     Future<Object?> probe(
@@ -508,7 +490,7 @@ class RCCrawler {
         return data;
       } on HistoryException catch (e) {
         if (e.issue != HistoryIssue.missing) discoveryFailed = true;
-        discoveryIssue = prioritize(discoveryIssue, e.issue);
+        discoveryIssue = HistoryIssue.prefer(discoveryIssue, e.issue);
         AppLogger.d(_tag, '历史课件目录 $source: ${e.issue.name}');
         return null;
       }
@@ -612,7 +594,7 @@ class RCCrawler {
       checkSession();
       final cached = await PptCache.load(lessonId, id);
       if (cached != null &&
-          cached.slides.isNotEmpty &&
+          cached.hasEverySlide &&
           cached.slides.length >= (pageCounts[id] ?? 0)) {
         if (await SlideImageStore.hasAllSlides(lessonId, cached.slides)) {
           complete.add(id);
@@ -652,12 +634,13 @@ class RCCrawler {
           },
       ];
       HistoryIssue? issue;
-      var hasMetadata = cached?.slides.isNotEmpty == true;
+      var bestPageCount = cached?.slides.length ?? 0;
       for (final fetch in sources) {
         try {
           final result = await fetch();
-          if (result is! Map)
+          if (result is! Map) {
             throw const HistoryException(HistoryIssue.invalid);
+          }
           final returnedLesson = result['lesson_id'] ?? result['lessonId'];
           final returnedId =
               result['presentation_id'] ?? result['presentationId'];
@@ -691,6 +674,8 @@ class RCCrawler {
           if (titles[id]?.isNotEmpty == true) {
             data.putIfAbsent('title', () => titles[id]);
           }
+          final expected = pageCounts[id] ?? cached?.expectedSlideCount;
+          if (expected != null) data['expectedSlideCount'] = expected;
           final parsed = Presentation.fromJson(data);
           if (parsed.slides.isEmpty ||
               parsed.slides.length != Presentation.rawSlidesOf(data)?.length ||
@@ -700,9 +685,9 @@ class RCCrawler {
           checkSession();
           final ready =
               await SlideImageStore.ensureAllSlides(lessonId, parsed.slides) &&
-              parsed.slides.length >= (pageCounts[id] ?? 0);
+              parsed.hasEverySlide;
           checkSession();
-          if (ready || !hasMetadata) {
+          if (ready || parsed.slides.length > bestPageCount) {
             await PptCache.save(
               lessonId,
               id,
@@ -711,17 +696,17 @@ class RCCrawler {
               courseName: courseName,
               verifyDisk: true,
             );
-            hasMetadata = true;
+            bestPageCount = parsed.slides.length;
           }
           if (ready) {
             complete.add(id);
             break;
           }
-          issue = prioritize(issue, HistoryIssue.images);
+          issue = HistoryIssue.prefer(issue, HistoryIssue.images);
         } on HistoryException catch (e) {
-          issue = prioritize(issue, e.issue);
+          issue = HistoryIssue.prefer(issue, e.issue);
         } catch (_) {
-          issue = prioritize(issue, HistoryIssue.invalid);
+          issue = HistoryIssue.prefer(issue, HistoryIssue.invalid);
         }
       }
       if (!complete.contains(id)) issues[id] = issue ?? HistoryIssue.missing;

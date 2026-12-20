@@ -491,6 +491,8 @@ class CourseCache {
               ? Presentation.rawSlidesOf(Map<String, dynamic>.from(data))
               : null;
 
+          final count = slides?.length ?? 0;
+          final expected = data is Map ? data['expectedSlideCount'] : null;
           result.add(
             CachedPresentation(
               lessonId: lessonId,
@@ -507,7 +509,7 @@ class CourseCache {
                                 '')
                           : '')
                       .toString(),
-              slideCount: slides is List ? slides.length : 0,
+              slideCount: expected is int && expected > count ? expected : count,
               savedAt: (json['savedAt'] as num?)?.toInt() ?? 0,
               bytes: await entity.length(),
             ),
