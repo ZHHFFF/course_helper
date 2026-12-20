@@ -4,8 +4,6 @@ import 'package:flutter_miuix/miuix.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:share_plus/share_plus.dart';
 
 import 'dart:async';
 import 'dart:convert';
@@ -3505,66 +3503,14 @@ class _PresentationPageState extends State<PresentationPage>
       return;
     }
 
-    // [防呆] 必须整份课件都缓存完才能导，否则会生成残缺 PDF。
-    // 实测 bug：第二次进课堂时缓存还没开始下，导出只拿到 1/42 页。
-    final pageUrls = SlideScanner.exportPageUrlsOf(_slideModels);
+    final pages = [
+      for (final url in SlideScanner.exportPageUrlsOf(_slideModels))
+        (widget.lessonId, url),
+    ];
     setState(() => _isExporting = true);
     try {
-      final paths = await SlideImageStore.cachedPagePaths(
-        widget.lessonId,
-        pageUrls,
-      );
-      if (!mounted) return;
-      if (paths.length != pageUrls.length) {
-        final p = SlideImagePrefetcher.progress.value;
-        _toast('课件还在缓存中（${p.label}），等缓存完成再转 PDF');
-        return;
-      }
-
-      if (paths.isEmpty) {
-        throw Exception('没有取到任何幻灯片图片');
-      }
-
-      // 2. 后台 isolate 合成
-      if (!mounted) return;
-      final result = await buildPptWithProgressDialog(context, paths);
-      if (!mounted) return;
-      if (!result.ok || result.bytes == null) {
-        throw Exception(result.error ?? '生成 PDF 失败');
-      }
-
-      // 3. 落盘 + 系统分享
-      final dir = await getApplicationDocumentsDirectory();
-      final raw =
-          'PPT_${widget.title}_${DateTime.now().millisecondsSinceEpoch}.pdf';
-      final safe = raw.replaceAll(RegExp(r'[\\/:*?"<>|\s]+'), '_');
-      final out = File('${dir.path}/$safe');
-      await out.writeAsBytes(result.bytes!);
-
-      if (!mounted) return;
-      final box = context.findRenderObject() as RenderBox?;
-      final origin = box != null
-          ? box.localToGlobal(Offset.zero) & box.size
-          : null;
-
-      await SharePlus.instance.share(
-        ShareParams(
-          files: [XFile(out.path, mimeType: 'application/pdf')],
-          subject: '${widget.title} 课件',
-          text: '共 ${result.written} 页',
-          sharePositionOrigin: origin,
-        ),
-      );
-
-      AppLogger.i(
-        '导出PDF',
-        '已导出 ${result.written}/${result.total} 页 → ${out.path}',
-      );
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('已导出 ${result.written}/${result.total} 页')),
-        );
-      }
+      final written = await exportAndShareCoursewarePdf(context, widget.title, pages);
+      if (mounted && written != null) _toast('已导出 $written 页');
     } catch (e) {
       AppLogger.e('导出PDF', '$e');
       if (mounted) {

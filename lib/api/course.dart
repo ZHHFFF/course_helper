@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 
 import 'api_service.dart';
 import 'rc_crawler.dart';
+import 'rc_history_api.dart';
 import '../utils/encrypt.dart';
 import '../models/active.dart';
 import '../models/course.dart';
@@ -316,42 +317,38 @@ class RCCourseApi extends Api {
   /// 才有）。课件页与缓存目录的关联必须**走 `courseId`**，见
   /// `CourseCache.findLessonIdsByCourseId`。
   static Future<List<Course>?> getAllCourses() async {
-    // 爬虫能力：并行抓取移动端学习列表、Web 端在修课程与 Web 端历史归档结课课程
-    try {
-      final results = await Future.wait([
-        getCourses(),
-        RCCrawler.getWebCourses(),
-        RCCrawler.getArchivedCourses(),
-      ]);
+    final api = RCHistoryApi('', AccountManager.currentSessionId);
+    HistoryIssue? issue;
+    var sourcesAvailable = 0;
 
-      final learningList = results[0] as Map<String, dynamic>?;
-      final webCourses = results[1] as List<Map<String, dynamic>>?;
-      final archivedCourses = results[2] as List<Map<String, dynamic>>?;
-
-      final merged = RCCrawler.mergeCourses(
-        learningList: learningList?['data'] is List
-            ? learningList!['data'] as List
-            : null,
-        webCourses: webCourses,
-        archivedCourses: archivedCourses,
-      );
-
-      return merged.isEmpty ? null : merged;
-    } catch (e) {
-      debugPrint('获取课程失败，尝试退回单一接口：$e');
-      final courses = await getCourses();
-      if (courses == null) return null;
-      final data = courses['data'];
-      if (data is! List || data.isEmpty) return null;
-      final list = <Course>[];
-      for (final item in data) {
-        if (item is! Map) continue;
-        try {
-          list.add(Course.fromRCJson(Map<String, dynamic>.from(item)));
-        } catch (_) {}
+    Future<T?> read<T>(Future<T> Function() fetch) async {
+      try {
+        final result = await fetch();
+        sourcesAvailable++;
+        return result;
+      } on HistoryException catch (e) {
+        issue = HistoryIssue.prefer(issue, e.issue);
+        return null;
       }
-      return list.isEmpty ? null : list;
     }
+
+    final (mobile, web, archived) = await (
+      read(() async {
+        final data = await api.read('/v/course_meta/learning_list/');
+        if (data is! List) throw const HistoryException(HistoryIssue.invalid);
+        return data;
+      }),
+      read(RCCrawler.getWebCourses),
+      read(RCCrawler.getArchivedCourses),
+    ).wait;
+    if (sourcesAvailable == 0) {
+      throw HistoryException(issue ?? HistoryIssue.invalid);
+    }
+    return RCCrawler.mergeCourses(
+      learningList: mobile,
+      webCourses: web,
+      archivedCourses: archived,
+    );
   }
 
   Future<int?> checkIn(String lessonId, {String? classroomId}) async {

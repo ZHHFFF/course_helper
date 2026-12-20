@@ -43,6 +43,10 @@ class Presentation {
   final int height;
   final String version;
   final List<PresentationSlide> slides;
+  final int? expectedSlideCount;
+
+  bool get hasEverySlide =>
+      slides.isNotEmpty && slides.length >= (expectedSlideCount ?? 0);
 
   Presentation({
     required this.title,
@@ -50,6 +54,7 @@ class Presentation {
     required this.height,
     required this.version,
     required this.slides,
+    this.expectedSlideCount,
   });
 
   static List<dynamic>? rawSlidesOf(Map<String, dynamic> json) {
@@ -101,6 +106,9 @@ class Presentation {
       height: _parseInt(rawHeight, 540),
       version: rawVersion.toString(),
       slides: slidesList,
+      expectedSlideCount: json['expectedSlideCount'] is int
+          ? json['expectedSlideCount'] as int
+          : rawSlides?.length,
     );
   }
 }

@@ -4,7 +4,7 @@ import 'package:course_helper/navigation/miuix_page_route.dart';
 // ============================================================================
 //
 // 「离线」的含义：图片全部走 `SlideImageStore` 的磁盘缓存
-// （`lessons/<lessonId>/ppt/images/<digest>.bin`），**不建 WebSocket、不连雨课堂**。
+// （`lessons/<lessonId>/ppt/images/<digest>.bin`），缺页时通过历史 HTTP 接口补齐。
 // 所以断网也能翻页 —— 这正是它与课堂内 `PresentationPage` 的根本区别
 // （后者是实时跟随老师进度 + 收题答题的）。
 //
@@ -15,13 +15,10 @@ import 'package:course_helper/navigation/miuix_page_route.dart';
 // ============================================================================
 
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_miuix/miuix.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:share_plus/share_plus.dart';
 
 import '../../cache/cached_image.dart';
 import '../../cache/ppt_cache.dart';
@@ -39,12 +36,18 @@ class CoursewareViewer extends StatefulWidget {
     required this.presentationId,
     required this.title,
     required this.topInset,
+    this.cacheLessonId,
+    this.prepare,
+    this.onMessage,
   });
 
   /// 缓存目录身份（`lessons/<lessonId>/`）
   final String lessonId;
 
   final String presentationId;
+  final String? cacheLessonId;
+  final Future<void> Function(bool refresh)? prepare;
+  final ValueChanged<String>? onMessage;
 
   /// 导出 PDF 时的文件名主体
   final String title;
@@ -67,13 +70,55 @@ class CoursewareViewerState extends State<CoursewareViewer> {
   bool _exporting = false;
   late Future<Presentation?> _future;
   Presentation? _cachedPresentation;
+  late String _imageLessonId = widget.lessonId;
+  Object? _loadIssue;
+  bool _loading = false;
 
   @override
   void initState() {
     super.initState();
-    // 只读本地缓存，不联网 —— 这是「离线浏览」的核心语义。
-    // 若这份课件还没缓存过，`load` 返回 null，界面给出对应提示。
-    _future = PptCache.load(widget.lessonId, widget.presentationId);
+    _future = _load();
+  }
+
+  Future<Presentation?> _load({bool refresh = false}) async {
+    _loading = true;
+    _loadIssue = null;
+    try {
+      final local = await PptCache.load(_imageLessonId, widget.presentationId);
+      if (widget.prepare == null ||
+          (!refresh &&
+              local != null &&
+              local.hasEverySlide &&
+              await SlideImageStore.hasAllSlides(
+                _imageLessonId,
+                local.slides,
+              ))) {
+        return local;
+      }
+      try {
+        await widget.prepare!(refresh);
+      } catch (e) {
+        _loadIssue = e;
+      }
+      final onlineLessonId = widget.cacheLessonId ?? widget.lessonId;
+      final online = await PptCache.load(onlineLessonId, widget.presentationId);
+      if (online != null &&
+          online.slides.isNotEmpty &&
+          (local == null ||
+              _loadIssue == null ||
+              _imageLessonId == onlineLessonId)) {
+        _imageLessonId = onlineLessonId;
+        return online;
+      }
+      return local;
+    } finally {
+      _loading = false;
+    }
+  }
+
+  void reload() {
+    if (_loading || _exporting || widget.prepare == null) return;
+    setState(() => _future = _load(refresh: true));
   }
 
   @override
@@ -126,6 +171,10 @@ class CoursewareViewerState extends State<CoursewareViewer> {
 
   void _toast(String message) {
     if (!mounted) return;
+    if (widget.onMessage case final messageHandler?) {
+      messageHandler(message);
+      return;
+    }
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(message), duration: const Duration(seconds: 3)),
     );
@@ -170,10 +219,12 @@ class CoursewareViewerState extends State<CoursewareViewer> {
             ),
             const SizedBox(height: 6),
             MiuixText(
-              '进课堂时它会自动缓存，也可以从课件列表里删掉这条记录',
+              _loadIssue?.toString() ?? '可以重新加载在线课件',
               fontSize: 13,
               color: colors.onSurfaceVariantSummary,
             ),
+            if (widget.prepare != null)
+              MiuixTextButton('重新加载', onPressed: reload),
           ],
         ),
       ),
@@ -265,7 +316,7 @@ class CoursewareViewerState extends State<CoursewareViewer> {
       MiuixPageRoute(
         builder: (context) => CoursewareFullscreenViewer(
           presentation: presentation,
-          lessonId: widget.lessonId,
+          lessonId: _imageLessonId,
           title: widget.title,
           initialIndex: _index,
         ),
@@ -305,7 +356,7 @@ class CoursewareViewerState extends State<CoursewareViewer> {
     return Image(
       // `SlideImage` 是走磁盘缓存的 ImageProvider：命中磁盘直接解码，
       // 没命中才下载。离线时没缓存会走 errorBuilder，不会白屏。
-      image: SlideImage(widget.lessonId, url),
+      image: SlideImage(_imageLessonId, url),
       fit: BoxFit.contain,
       loadingBuilder: (context, child, loadingProgress) {
         if (loadingProgress == null) return child;
@@ -347,6 +398,8 @@ class CoursewareViewerState extends State<CoursewareViewer> {
                 fontSize: 12,
                 color: MiuixTheme.of(context).colors.onSurfaceVariantSummary,
               ),
+              if (widget.prepare != null)
+                MiuixTextButton('重新加载此课件', onPressed: reload),
             ],
           ),
         ),
@@ -364,54 +417,28 @@ class CoursewareViewerState extends State<CoursewareViewer> {
     setState(() => _exporting = true);
 
     try {
-      final pageUrls = SlideScanner.exportPageUrlsOf(presentation.slides);
-      if (pageUrls.isEmpty) throw Exception('这份课件没有任何图片');
-      final paths = await SlideImageStore.cachedPagePaths(
-        widget.lessonId,
-        pageUrls,
-      );
-      if (!mounted) return;
-      if (paths.length != pageUrls.length) {
-        AppLogger.w(_tag, '拒绝导出：只有 ${paths.length}/${pageUrls.length} 页有缓存');
-        _toast(
-          '还有 ${pageUrls.length - paths.length} 页没缓存，导出会缺页。'
-          '请先进课堂把这节课的课件缓存完整',
-        );
-        return;
+      var data = presentation;
+      if (widget.prepare != null &&
+          _loadIssue == null &&
+          (!data.hasEverySlide ||
+              !await SlideImageStore.hasAllSlides(
+                _imageLessonId,
+                data.slides,
+              ))) {
+        final repaired = await _load();
+        if (repaired != null) {
+          data = repaired;
+          if (mounted) setState(() => _future = Future.value(repaired));
+        }
       }
-
       if (!mounted) return;
-      final result = await buildPptWithProgressDialog(context, paths);
-      if (!mounted) return;
-      if (!result.ok || result.bytes == null) {
-        throw Exception(result.error ?? '生成 PDF 失败');
+      if (!data.hasEverySlide) {
+        throw const FormatException('课件页数不完整，请重新加载后再导出');
       }
-
-      final dir = await getApplicationDocumentsDirectory();
-      final raw =
-          '课件_${widget.title}_${DateTime.now().millisecondsSinceEpoch}.pdf';
-      final safe = raw.replaceAll(RegExp(r'[\\/:*?"<>|\s]+'), '_');
-      final out = File('${dir.path}/$safe');
-      await out.writeAsBytes(result.bytes!);
-
-      if (!mounted) return;
-      final box = context.findRenderObject() as RenderBox?;
-      final origin = box != null
-          ? box.localToGlobal(Offset.zero) & box.size
-          : null;
-
-      await SharePlus.instance.share(
-        ShareParams(
-          files: [XFile(out.path, mimeType: 'application/pdf')],
-          subject: '${widget.title} 课件',
-          text: '共 ${result.written} 页',
-          sharePositionOrigin: origin,
-        ),
-      );
-      AppLogger.i(
-        _tag,
-        '已导出 ${result.written}/${result.total} 页 → ${out.path}',
-      );
+      await exportAndShareCoursewarePdf(context, widget.title, [
+        for (final url in SlideScanner.exportPageUrlsOf(data.slides))
+          (_imageLessonId, url),
+      ]);
     } catch (e) {
       AppLogger.e(_tag, '导出失败：$e');
       _toast('导出失败：$e');

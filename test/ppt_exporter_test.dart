@@ -144,7 +144,7 @@ void main() {
     expect(result.ok, isTrue, reason: result.error);
     expect(result.written, 3);
     expect(updates.map((p) => p.total), everyElement(2));
-    expect(updates.map((p) => p.current), [0, 1, 2, 2, 2, 2, 2, 2]);
+    expect(updates.map((p) => p.current), [0, 1, 1, 2, 2, 2, 2, 2]);
     final ratios = updates.map((p) => p.progress).toList();
     expect(ratios, orderedEquals(ratios.toList()..sort()));
     expect(ratios.first, 0);

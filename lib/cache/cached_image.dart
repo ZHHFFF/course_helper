@@ -92,7 +92,8 @@ class SlideImageStore {
   static Future<File?> existing(String lessonId, String url) async {
     if (url.trim().isEmpty) return null;
     try {
-      final file = await fileFor(lessonId, url);
+      final dir = await imageDir(lessonId, create: false);
+      final file = File(p.join(dir.path, '${_digest(url)}.bin'));
       if (!await file.exists()) return null;
       final stat = await file.stat();
       if (_validated[file.path] != (stat.size, stat.modified)) {
@@ -159,7 +160,11 @@ class SlideImageStore {
 
   static Future<File> _downloadOnce(String lessonId, String url) async {
     final target = await fileFor(lessonId, url);
-    final response = await _dio.get<List<int>>(url);
+    final cached = await existing(lessonId, url);
+    if (cached != null) return cached;
+    final response = await _dio.get<List<int>>(
+      url.startsWith('//') ? 'https:$url' : url,
+    );
     final data = response.data;
 
     if (data == null || !await _isDecodableImage(data)) {
@@ -264,8 +269,10 @@ class SlideImageStore {
       if (next > bytes.length) return false;
       final type = data.getUint32(offset + 4);
       // 保留旧解码器对 IHDR、IDAT、PLTE、tRNS 的校验，不扩大到辅助元数据块。
-      if (type == 0x49484452 || type == 0x49444154 ||
-          type == 0x504c5445 || type == 0x74524e53) {
+      if (type == 0x49484452 ||
+          type == 0x49444154 ||
+          type == 0x504c5445 ||
+          type == 0x74524e53) {
         if (getCrc32(Uint8List.sublistView(bytes, offset + 4, next - 4)) !=
             data.getUint32(next - 4)) {
           return false;
@@ -292,28 +299,47 @@ class SlideImageStore {
   /// 不能各写一份（写歪了就变成「明明缓存了却显示不出来」）。
   static String digestOf(String url) => _digest(url);
 
-  /// 只查本地，按缓存键去重并限制同时解码的图片数。调用方必须核对页数。
-  static Future<List<String>> cachedPagePaths(
-    String lessonId,
-    List<String> pages,
-  ) async {
-    final urls = <String, String>{
-      for (final url in pages)
-        if (url.isNotEmpty) _digest(url): url,
-    };
-    final paths = <String, String>{};
-    final entries = urls.entries.toList();
-    for (var i = 0; i < entries.length; i += 4) {
-      await Future.wait(
-        entries.skip(i).take(4).map((entry) async {
-          final file = await existing(lessonId, entry.value);
-          if (file != null) paths[entry.key] = file.path;
-        }),
-      );
+  /// Resolve pages in order with at most four concurrent cache lookups and downloads.
+  static Future<List<String>> preparePagePaths(
+    List<(String, String)> pages, {
+    void Function(int, int)? onProgress,
+  }) async {
+    final paths = <(String, String), String>{};
+    final urls = <(String, String), String>{};
+    for (final (lessonId, url) in pages) {
+      if (url.trim().isNotEmpty) {
+        urls.putIfAbsent((lessonId, _digest(url)), () => url);
+      }
     }
+    final entries = urls.entries.toList();
+    var next = 0;
+    var processed = 0;
+    onProgress?.call(processed, entries.length);
+    Future<void> worker() async {
+      while (next < entries.length) {
+        final entry = entries[next++];
+        final (lessonId, _) = entry.key;
+        try {
+          final file =
+              await existing(lessonId, entry.value) ??
+              await download(lessonId, entry.value);
+          paths[entry.key] = file.path;
+        } catch (e) {
+          AppLogger.d(
+            _tag,
+            'PDF 图片准备失败：${e is DioException ? e.response?.statusCode ?? e.type.name : e.runtimeType}',
+          );
+        } finally {
+          onProgress?.call(++processed, entries.length);
+        }
+      }
+    }
+
+    await Future.wait([
+      for (var i = 0; i < 4 && i < entries.length; i++) worker(),
+    ]);
     return [
-      for (final url in pages)
-        if (url.isNotEmpty) ?paths[_digest(url)],
+      for (final (lessonId, url) in pages) ?paths[(lessonId, _digest(url))],
     ];
   }
 
@@ -352,7 +378,10 @@ class SlideImageStore {
           try {
             await fetch(lessonId, url);
           } catch (e) {
-            AppLogger.w(_tag, '历史课件图片下载失败（$url）：$e');
+            AppLogger.w(
+              _tag,
+              '课件图片下载失败：${e is DioException ? e.response?.statusCode ?? e.type.name : e.runtimeType}',
+            );
           }
         }),
       );
