@@ -182,7 +182,8 @@ class ApiService {
         maxWidth: 90,
         enabled: kDebugMode,
         filter: (options, args) {
-          if (args.data.toString().contains('<html>')) {
+          if (options.extra['privateResponse'] == true ||
+              args.data.toString().contains('<html>')) {
             return false;
           }
           return !args.isResponse || !args.hasUint8ListData;
@@ -202,6 +203,7 @@ class ApiService {
     int? receiveTimeoutSeconds,
     bool allowRedirects = true,
     String? userId,
+    bool throwOnError = false,
   }) async {
     try {
       final options = Options(
@@ -209,7 +211,10 @@ class ApiService {
         headers: headers,
         responseType: responseType,
         receiveTimeout: Duration(seconds: receiveTimeoutSeconds ?? 10),
-        extra: {'userId': userId ?? AccountManager.currentSessionId},
+        extra: {
+          'userId': userId ?? AccountManager.currentSessionId,
+          'privateResponse': throwOnError,
+        },
       );
 
       var response = await _dio.request(
@@ -249,6 +254,7 @@ class ApiService {
       _observeServerTime(response);
       return response;
     } catch (e, stackTrace) {
+      if (throwOnError) rethrow;
       debugPrint('HTTP Exception [$url]: $e\n$stackTrace');
     }
     return null;

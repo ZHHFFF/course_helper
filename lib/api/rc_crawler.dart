@@ -1,9 +1,8 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:io' show WebSocket;
 
 import '../cache/cached_image.dart';
 import '../cache/ppt_cache.dart';
+import '../cache/course_cache.dart';
 import '../models/course.dart';
 import '../models/presentation.dart';
 import '../models/rc_activity.dart';
@@ -11,15 +10,25 @@ import '../models/user.dart';
 import '../platform.dart';
 import '../session/account.dart';
 import '../utils/app_logger.dart';
-import 'api_service.dart';
-import 'course.dart';
+import 'rc_history_api.dart';
 
 /// 以课件 ID 统计下载结果，缺图或无元数据都需要重试。
 class LessonDownload {
-  const LessonDownload(this.complete, this.failed);
+  const LessonDownload(
+    this.complete,
+    this.failed, {
+    this.presentations = const {},
+    this.issues = const {},
+    this.pageCounts = const {},
+    this.discoveryIssue,
+  });
 
   final Set<String> complete;
   final Set<String> failed;
+  final Map<String, String> presentations;
+  final Map<String, HistoryIssue> issues;
+  final Map<String, int> pageCounts;
+  final HistoryIssue? discoveryIssue;
 }
 
 /// 雨课堂爬虫模块
@@ -73,11 +82,16 @@ class RCCrawler {
     final Map<String, Course> courseMap = {};
 
     Course? findExisting(String classId, String courseId) {
-      if (classId.isNotEmpty && courseMap.containsKey(classId)) return courseMap[classId];
-      if (courseId.isNotEmpty && courseMap.containsKey(courseId)) return courseMap[courseId];
+      if (classId.isNotEmpty && courseMap.containsKey(classId)) {
+        return courseMap[classId];
+      }
       for (final c in courseMap.values) {
         if (classId.isNotEmpty && c.classId == classId) return c;
-        if (courseId.isNotEmpty && c.courseId == courseId) return c;
+        if (courseId.isNotEmpty &&
+            c.courseId == courseId &&
+            (classId.isEmpty || c.classId.isEmpty)) {
+          return c;
+        }
       }
       return null;
     }
@@ -100,8 +114,19 @@ class RCCrawler {
     if (webCourses != null) {
       for (final item in webCourses) {
         try {
-          final classId = (item['classroom_id'] ?? item['classroomId'] ?? item['class_id'] ?? item['id'] ?? '').toString();
-          final courseId = (item['course_id'] ?? item['courseId'] ?? '').toString();
+          final classId =
+              (item['classroom_id'] ??
+                      item['classroomId'] ??
+                      item['class_id'] ??
+                      item['id'] ??
+                      '')
+                  .toString();
+          final course = item['course'] is Map
+              ? item['course'] as Map
+              : const {};
+          final courseId =
+              (item['course_id'] ?? item['courseId'] ?? course['id'] ?? '')
+                  .toString();
           final key = classId.isNotEmpty ? classId : courseId;
           if (key.isEmpty) continue;
 
@@ -109,7 +134,8 @@ class RCCrawler {
           if (existing == null) {
             final teacherName = item['teacher'] is Map
                 ? (item['teacher']['name'] ?? '未知教师').toString()
-                : (item['teacher_name'] ?? item['teacher'] ?? '未知教师').toString();
+                : (item['teacher_name'] ?? item['teacher'] ?? '未知教师')
+                      .toString();
             final teacherAvatar = item['teacher'] is Map
                 ? (item['teacher']['avatar'] ?? '').toString()
                 : (item['teacher_avatar'] ?? '').toString();
@@ -118,10 +144,27 @@ class RCCrawler {
               courseId: courseId,
               classId: classId,
               image: teacherAvatar,
-              name: (item['course_name'] ?? item['name'] ?? '未知课程').toString(),
+              name:
+                  (item['course_name'] ??
+                          course['name'] ??
+                          item['name'] ??
+                          '未知课程')
+                      .toString(),
               teacher: teacherName,
               note: (item['classroom_name'] ?? '').toString(),
               state: true,
+            );
+          } else if (existing.classId.isEmpty && classId.isNotEmpty) {
+            courseMap.remove(existing.courseId);
+            courseMap[key] = Course(
+              courseId: existing.courseId,
+              classId: classId,
+              image: existing.image,
+              name: existing.name,
+              teacher: existing.teacher,
+              note: existing.note,
+              state: existing.state,
+              lessonId: existing.lessonId,
             );
           }
         } catch (_) {}
@@ -132,12 +175,25 @@ class RCCrawler {
     if (archivedCourses != null) {
       for (final item in archivedCourses) {
         try {
-          final classId = (item['classroom_id'] ?? item['classroomId'] ?? item['class_id'] ?? item['id'] ?? '').toString();
-          final courseId = (item['course_id'] ?? item['courseId'] ?? '').toString();
+          final classId =
+              (item['classroom_id'] ??
+                      item['classroomId'] ??
+                      item['class_id'] ??
+                      item['id'] ??
+                      '')
+                  .toString();
+          final course = item['course'] is Map
+              ? item['course'] as Map
+              : const {};
+          final courseId =
+              (item['course_id'] ?? item['courseId'] ?? course['id'] ?? '')
+                  .toString();
           final key = classId.isNotEmpty ? classId : courseId;
           if (key.isEmpty) continue;
 
-          final rawName = (item['course_name'] ?? item['name'] ?? '未知课程').toString();
+          final rawName =
+              (item['course_name'] ?? course['name'] ?? item['name'] ?? '未知课程')
+                  .toString();
           final teacherName = item['teacher'] is Map
               ? (item['teacher']['name'] ?? '未知教师').toString()
               : (item['teacher_name'] ?? item['teacher'] ?? '未知教师').toString();
@@ -161,17 +217,31 @@ class RCCrawler {
             );
           } else {
             // 找到对应的已有课程条目，原地更新为已结课（同时补齐缺失的 classId/courseId）
-            final existingKey = existing.classId.isNotEmpty && courseMap.containsKey(existing.classId)
+            final existingKey =
+                existing.classId.isNotEmpty &&
+                    courseMap.containsKey(existing.classId)
                 ? existing.classId
-                : (existing.courseId.isNotEmpty && courseMap.containsKey(existing.courseId)
-                    ? existing.courseId
-                    : key);
-            courseMap[existingKey] = Course(
-              courseId: existing.courseId.isNotEmpty ? existing.courseId : courseId,
+                : (existing.courseId.isNotEmpty &&
+                          courseMap.containsKey(existing.courseId)
+                      ? existing.courseId
+                      : key);
+            if (existing.classId.isEmpty &&
+                classId.isNotEmpty &&
+                existingKey != key) {
+              courseMap.remove(existingKey);
+            }
+            courseMap[existing.classId.isEmpty && classId.isNotEmpty
+                ? key
+                : existingKey] = Course(
+              courseId: existing.courseId.isNotEmpty
+                  ? existing.courseId
+                  : courseId,
               classId: existing.classId.isNotEmpty ? existing.classId : classId,
               image: existing.image.isNotEmpty ? existing.image : teacherAvatar,
               name: existing.name.isNotEmpty ? existing.name : rawName,
-              teacher: existing.teacher.isNotEmpty ? existing.teacher : teacherName,
+              teacher: existing.teacher.isNotEmpty
+                  ? existing.teacher
+                  : teacherName,
               note: displayNote,
               state: false,
               lessonId: existing.lessonId,
@@ -219,17 +289,40 @@ class RCCrawler {
   }
 
   /// 获取 Web 端未归档课程列表
-  static Future<List<Map<String, dynamic>>?> getWebCourses({String? userId}) async {
-    final url = '/v2/api/web/courses/list?identity=2';
-    final response = await ApiService.sendRequest(url, userId: userId);
-    return extractCoursesList(response?.data);
+  static Future<List<Map<String, dynamic>>?> getWebCourses({
+    String? userId,
+  }) async {
+    return _readWebCourses(
+      '/v2/api/web/courses/list',
+      userId,
+      params: {'identity': '2'},
+    );
   }
 
   /// 获取 Web 端已归档/已结课历史课程列表
-  static Future<List<Map<String, dynamic>>?> getArchivedCourses({String? userId}) async {
-    final url = '/v2/api/web/classroom_archive';
-    final response = await ApiService.sendRequest(url, userId: userId);
-    return extractCoursesList(response?.data);
+  static Future<List<Map<String, dynamic>>?> getArchivedCourses({
+    String? userId,
+  }) async {
+    return _readWebCourses('/v2/api/web/classroom_archive', userId);
+  }
+
+  static Future<List<Map<String, dynamic>>?> _readWebCourses(
+    String path,
+    String? userId, {
+    Map<String, String>? params,
+  }) async {
+    try {
+      final api = RCHistoryApi('', userId ?? AccountManager.currentSessionId);
+      final data = await api.read(
+        path,
+        params: params,
+        refererPath: '/v2/web/index',
+      );
+      return extractCoursesList({'data': data});
+    } on HistoryException catch (e) {
+      AppLogger.d(_tag, '历史课程目录：${e.issue.name}');
+      return null;
+    }
   }
 
   /// 拉取指定班级/课程的教学活动与课件日志
@@ -238,24 +331,48 @@ class RCCrawler {
     String? userId,
   }) async {
     if (classroomId.trim().isEmpty) return null;
-    final url = '/v2/api/web/logs/learn/$classroomId?actype=-1&page=0&offset=500&sort=-1';
-    final response = await ApiService.sendRequest(url, userId: userId);
-    if (response?.data == null) return null;
-    return RCActivity.parseActivitiesJson(response!.data, classroomId: classroomId);
+    final api = RCHistoryApi(
+      classroomId,
+      userId ?? AccountManager.currentSessionId,
+    );
+    final activities = <(String, int, String), RCActivity>{};
+    for (var page = 0; ; page++) {
+      final data = await api.read(
+        '/v2/api/web/logs/learn/${Uri.encodeComponent(classroomId)}',
+        refererPath: '/v2/web/studentLog/${Uri.encodeComponent(classroomId)}',
+        params: {
+          'actype': '-1',
+          'page': '$page',
+          'offset': '100',
+          'sort': '-1',
+        },
+      );
+      final rows = data is Map ? data['activities'] ?? data['list'] : data;
+      if (rows is! List ||
+          (rows.isNotEmpty && rows.every((row) => row is! Map))) {
+        throw const HistoryException(HistoryIssue.invalid);
+      }
+      final previousCount = activities.length;
+      final parsed = RCActivity.parseActivitiesJson(
+        rows,
+        classroomId: classroomId,
+      );
+      for (final activity in parsed) {
+        activities[(activity.id, activity.type, activity.coursewareId)] =
+            activity;
+      }
+      final more = data is Map ? data['has_more'] ?? data['hasMore'] : null;
+      if (more != true && more != 1 && more != '1') break;
+      if (activities.length == previousCount) {
+        throw const HistoryException(HistoryIssue.invalid);
+      }
+    }
+    return activities.values.toList()
+      ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
   }
 
-  /// 抓取指定历史课堂的课件 PPT 并落盘到本地缓存
-  ///
-  /// 流程：
-  /// 1. 尝试从活动本身提取的 presentationId、已缓存数据进行直连或装载；
-  /// 2. 签到进课堂获取鉴权凭证（宽容处理，支持传入 classroomId 并保留降级策略）；
-  /// 3. 多路发现 presentationId：
-  ///    - 直接活动提取（content/res_list）
-  ///    - 学生历史报告 / 详情 API (`lesson-summary/student`, `classroom-report/student/lesson-info`, `lesson/presentation/active`)
-  ///    - Web 端课后课件接口 (`/v2/api/web/lessonafter/{id}/presentation`)
-  ///    - 实时课堂 WebSocket 握手
-  ///    - 课件资料卡片接口 (`/v2/api/web/cards/detlist`)
-  /// 4. 保存元数据并等待所有投影片图片落盘；缺图时保留元数据供下次补抓。
+  /// Discover the lesson's presentations and prepare their independent caches.
+  /// A viewer repairing one presentation passes its exact ID as [onlyPresentation].
   static Future<LessonDownload> crawlLessonPresentations({
     required String lessonId,
     required String courseId,
@@ -265,313 +382,391 @@ class RCCrawler {
     List<String>? presentationIds,
     RCActivity? activity,
     User? user,
+    String? onlyPresentation,
+    bool refresh = false,
   }) async {
-    final effectiveClassroomId =
-        (classroomId != null && classroomId.trim().isNotEmpty)
-        ? classroomId.trim()
-        : (activity?.classroomId ?? '').trim();
-
-    final candidatePresIds = <String>{};
-    final complete = <String>{};
-    final failed = <String>{};
     final session = AccountManager.currentSessionId;
     final server = PlatformManager().currentServer;
     final platform = PlatformManager().currentPlatform;
-    final owner = user ?? AccountManager.currentUser;
-    final api = RCCourseApi(owner);
+    final classId =
+        (classroomId?.isNotEmpty == true
+                ? classroomId!
+                : activity?.classroomId ?? '')
+            .trim();
+    final api = RCHistoryApi(classId, user?.uid ?? session);
+    final l = Uri.encodeComponent(lessonId);
+    final c = Uri.encodeComponent(classId);
+    final a = Uri.encodeComponent(activity?.id ?? lessonId);
+    final overview = '/m/v2/lesson/student/$l/overview';
+    final student = classId.isEmpty ? overview : '/v2/web/student-v3/$c/$l/$a';
+    final summaryParams = {'lesson_id': lessonId};
+    final reportParams = {
+      ...summaryParams,
+      'front_time': '${DateTime.now().millisecondsSinceEpoch}',
+    };
+    final titles = <String, String>{};
+    final pageCounts = <String, int>{};
+    final complete = <String>{};
+    final issues = <String, HistoryIssue>{};
+    HistoryIssue? discoveryIssue;
+    var catalogRead = false;
+    var discoveryFailed = false;
+
     void checkSession() {
       if (session != AccountManager.currentSessionId ||
           platform != PlatformManager().currentPlatform ||
           server != PlatformManager().currentServer) {
-        throw StateError('账号或服务器已切换，抓取已停止');
+        throw const HistoryException(HistoryIssue.login);
       }
     }
 
-    void collect(dynamic items) {
-      if (items is! List) return;
-      for (final item in items) {
-        if (item is Map) {
-          final lesson = item['lesson_id'] ?? item['lessonId'];
-          if (lesson != null && lesson.toString() != lessonId) continue;
-        }
-        final raw = item is Map
-            ? item['presentation_id'] ?? item['presentationId'] ?? item['id']
-            : item;
-        if (raw is! String && raw is! int) continue;
-        final id = raw.toString().trim();
-        if (!const {'', '0', 'null', 'undefined'}.contains(id)) {
-          candidatePresIds.add(id);
-        }
-      }
-    }
-
-    collect([
-      presentationId,
-      ...?presentationIds,
-      ...?activity?.presentationIds,
-    ]);
-
-    // 单独读取已知课件时保留离线命中。课堂抓取必须先收集所有来源。
-    if (activity == null && candidatePresIds.length == 1) {
-      final pid = candidatePresIds.single;
-      final cached = await PptCache.load(lessonId, pid);
-      if (cached != null &&
-          cached.slides.isNotEmpty &&
-          await SlideImageStore.hasAllSlides(lessonId, cached.slides)) {
-        return LessonDownload({pid}, failed);
-      }
-      checkSession();
-    }
-
-    // 1. 签到进课堂（宽容处理，携带 classroomId，避免 set-auth 断言崩溃）
-    try {
-      final checkInRes = await api.checkIn(
-        lessonId,
-        classroomId: effectiveClassroomId,
-      );
-      if (checkInRes != 0 && api.bearerToken == null) {
-        AppLogger.d(_tag, '历史课堂签到返回 code=$checkInRes，进入多路探测链路');
-      }
-    } catch (e) {
-      AppLogger.d(_tag, '签到异常（历史课堂忽略）：$e');
-    }
-
-    // 不同来源可能只列出部分课件，按首次出现的顺序合并。
-    Future<void> discover(
-      Future<Map<String, dynamic>?> Function() fetch,
+    Future<Object?> read(
+      String path,
+      Map<String, String> params,
+      String referer,
     ) async {
       checkSession();
+      final result = await api.read(path, params: params, refererPath: referer);
+      checkSession();
+      return result;
+    }
+
+    // Explicitly scoped to presentation lists. Generic activity, timeline and
+    // slide IDs are never interpreted as presentation IDs.
+    void collect(Object? items, {bool entry = false}) {
+      if (items is List) {
+        for (final item in items) {
+          collect(item, entry: true);
+        }
+      } else if (items is Map) {
+        final returnedLesson = items['lesson_id'] ?? items['lessonId'];
+        if (returnedLesson != null && '$returnedLesson' != lessonId) return;
+        for (final key in const [
+          'presentations',
+          'presentationIds',
+          'presentation_ids',
+          'presentation_list',
+          'presentationList',
+          'presentation',
+          'list',
+        ]) {
+          collect(items[key], entry: key == 'presentation');
+        }
+        final id =
+            items['presentation_id'] ??
+            items['presentationId'] ??
+            (entry ? items['id'] : null);
+        final title = (items['title'] ?? items['name'] ?? '').toString();
+        if (id is String || id is int) {
+          collect(id);
+          final key = id.toString().trim();
+          if (title.isNotEmpty && titles[key]?.isEmpty == true) {
+            titles[key] = title;
+          }
+          final count = int.tryParse(
+            '${items['totalCount'] ?? items['slideCount']}',
+          );
+          if (count != null && count > 0)
+            pageCounts.putIfAbsent(key, () => count);
+        }
+      } else if (items is String || items is int) {
+        final id = items.toString().trim();
+        if (!const {'', '0', 'null', 'undefined'}.contains(id)) {
+          titles.putIfAbsent(id, () => '');
+        }
+      }
+    }
+
+    // Prefer explicit authentication and transport failures to ambiguous
+    // legacy-endpoint 404s when every alternative failed.
+    HistoryIssue prioritize(HistoryIssue? previous, HistoryIssue next) {
+      const priority = [
+        HistoryIssue.missing,
+        HistoryIssue.server,
+        HistoryIssue.invalid,
+        HistoryIssue.offline,
+        HistoryIssue.images,
+        HistoryIssue.forbidden,
+        HistoryIssue.login,
+      ];
+      return previous == null ||
+              priority.indexOf(next) > priority.indexOf(previous)
+          ? next
+          : previous;
+    }
+
+    Future<Object?> probe(
+      Future<Object?> Function() fetch,
+      String source,
+    ) async {
       try {
         final data = await fetch();
-        if (data == null) return;
-        final id = data['lesson_id'] ?? data['lessonId'];
-        if (id != null && id.toString() != lessonId) return;
-        collect(data['presentations']);
-        collect(data['presentation_list']);
-        collect([data['presentation'], data['presentation_id']]);
-      } catch (e) {
-        AppLogger.d(_tag, '课堂课件列表读取失败: $e');
+        if (data is! Map && data is! List) {
+          throw const HistoryException(HistoryIssue.invalid);
+        }
+        catalogRead = true;
+        return data;
+      } on HistoryException catch (e) {
+        if (e.issue != HistoryIssue.missing) discoveryFailed = true;
+        discoveryIssue = prioritize(discoveryIssue, e.issue);
+        AppLogger.d(_tag, '历史课件目录 $source: ${e.issue.name}');
+        return null;
       }
     }
 
-    await discover(() => api.getLessonSummary(lessonId));
-    if (effectiveClassroomId.isNotEmpty) {
-      checkSession();
-      try {
-        collect(
-          await api.getLessonAfterPresentations(lessonId, effectiveClassroomId),
-        );
-      } catch (e) {
-        AppLogger.d(_tag, 'lessonafter presentation 探测失败: $e');
-      }
-    }
-    await discover(() => api.getClassroomReportLessonInfo(lessonId));
-    checkSession();
-
-    // 链路 D：在线实时课堂 WebSocket 握手探测（仅在有 lessonToken 时尝试）
-    final lessonToken = api.lessonTokenFor(lessonId);
-    if (candidatePresIds.isEmpty && lessonToken != null) {
-      try {
-        final currentServerName = PlatformManager().currentServer.name;
-        final wsUrl = currentServerName == 'yuketang'
-            ? 'wss://www.yuketang.cn/wsapp/'
-            : 'wss://$currentServerName.yuketang.cn/wsapp/';
-
-        final ws = await WebSocket.connect(
-          wsUrl,
-        ).timeout(const Duration(seconds: 4));
-        final completer = Completer<void>();
-
-        final helloData = {
-          "op": "hello",
-          "userid": owner?.uid ?? session,
-          "role": "student",
-          "auth": lessonToken,
-          "lessonid": lessonId,
-        };
-        ws.add(jsonEncode(helloData));
-
-        final sub = ws.listen((msg) {
-          try {
-            final data = jsonDecode(msg);
-            if (data is Map) {
-              if (data['presentation'] != null) {
-                final pres = data['presentation'].toString().trim();
-                if (pres.isNotEmpty) candidatePresIds.add(pres);
-              }
-              if (data['timeline'] is List) {
-                for (final ev in data['timeline']) {
-                  if (ev['type'] == 'slide' && ev['pres'] != null) {
-                    final pres = ev['pres'].toString().trim();
-                    if (pres.isNotEmpty) candidatePresIds.add(pres);
-                  }
-                }
-              }
-              if (candidatePresIds.isNotEmpty ||
-                  data['op'] == 'hello' ||
-                  data['message'] == 'lesson finished') {
-                if (!completer.isCompleted) completer.complete();
-              }
+    final knownId =
+        onlyPresentation ??
+        (activity == null && (presentationIds?.isEmpty ?? true)
+            ? presentationId
+            : null);
+    if (knownId != null) {
+      collect(knownId);
+    } else if (activity?.isCourseware == true) {
+      collect([
+        ...activity!.presentationIds,
+        presentationId,
+        ...?presentationIds,
+      ]);
+      if (titles.isEmpty) collect(lessonId);
+    } else {
+      final results = await Future.wait([
+        probe(
+          () => read(
+            '/api/v3/classroom-report/student/review',
+            reportParams,
+            overview,
+          ),
+          'review',
+        ),
+        probe(
+          () => read('/api/v3/lesson-summary/student', summaryParams, student),
+          'summary',
+        ),
+        probe(
+          () => read('/api/v3/classroom-report/student/lesson-info', {
+            ...summaryParams,
+            'lessonId': lessonId,
+          }, overview),
+          'report',
+        ),
+        probe(
+          () => read(
+            '/api/v3/classroom-report/student/detail',
+            reportParams,
+            overview,
+          ),
+          'detail',
+        ),
+        if (classId.isNotEmpty)
+          probe(
+            () => read('/v2/api/web/lessonafter/$l/presentation', {
+              'classroom_id': classId,
+            }, student),
+            'lessonafter',
+          ),
+      ]);
+      final review = results[0];
+      if (review is Map) {
+        final rawTimeline = review['timelineList'];
+        final timeline = rawTimeline is Map ? rawTimeline['list'] : rawTimeline;
+        if (timeline is List) {
+          for (final item in timeline.whereType<Map>()) {
+            if (item['type'] == 'slide') {
+              collect(item['presentationId'] ?? item['pres']);
             }
-          } catch (_) {}
-        });
-
-        await completer.future.timeout(
-          const Duration(seconds: 3),
-          onTimeout: () {},
-        );
-        await sub.cancel();
-        await ws.close();
-      } catch (e) {
-        AppLogger.d(_tag, 'WS 探测 presentationId 失败: $e');
-      }
-    }
-
-    // 备用兜底：若握手或接口探测仍未拿到 presentationId，尝试将 lessonId 本身作为 presentationId
-    if (candidatePresIds.isEmpty) {
-      candidatePresIds.add(lessonId);
-    }
-
-    // 每个 ID 独立验证、下载、落盘。一个失败不影响同课堂的其他课件。
-    for (final presId in candidatePresIds) {
-      checkSession();
-      try {
-        final pres = await PptCache.load(lessonId, presId);
-        if (pres != null && pres.slides.isNotEmpty) {
-          checkSession();
-          if (await SlideImageStore.ensureAllSlides(lessonId, pres.slides)) {
-            complete.add(presId);
-            continue;
           }
         }
+      }
+      for (final data in results.skip(1)) {
+        collect(data);
+      }
+      collect(activity?.presentationIds);
+      collect(presentationId);
+      collect(presentationIds);
+      checkSession();
+      final oldOrder = await CourseCache.readPresentationOrder(lessonId);
+      if (titles.isNotEmpty && catalogRead) {
+        try {
+          await CourseCache.writePresentationOrder(lessonId, [
+            ...titles.keys,
+            for (final id in oldOrder)
+              if (!titles.containsKey(id)) id,
+          ]);
+        } catch (e) {
+          AppLogger.w(_tag, '保存课件顺序失败：${e.runtimeType}');
+        }
+      }
+    }
 
-        // 缓存图片链接可能过期，缺图时允许刷新本份元数据。
-        final sources = [
-          () => api.getPresentation(presId),
-          () => api.getLessonSummaryPresentation(presId, lessonId),
-          if (effectiveClassroomId.isNotEmpty)
-            () => api.getLessonAfterPresentationDetail(
-              presId,
-              effectiveClassroomId,
-            ),
-        ];
-        for (final fetch in sources) {
-          checkSession();
-          final data = await fetch();
-          if (data == null ||
-              Presentation.rawSlidesOf(data)?.isNotEmpty != true) {
-            continue;
+    if (titles.isEmpty) {
+      return LessonDownload(
+        complete,
+        {},
+        discoveryIssue: !catalogRead || discoveryFailed
+            ? discoveryIssue
+            : HistoryIssue.missing,
+      );
+    }
+
+    for (final id in titles.keys) {
+      checkSession();
+      final cached = await PptCache.load(lessonId, id);
+      if (cached != null &&
+          cached.slides.isNotEmpty &&
+          cached.slides.length >= (pageCounts[id] ?? 0)) {
+        if (await SlideImageStore.hasAllSlides(lessonId, cached.slides)) {
+          complete.add(id);
+          if (!refresh) continue;
+        } else if (!refresh &&
+            await SlideImageStore.ensureAllSlides(lessonId, cached.slides)) {
+          complete.add(id);
+          continue;
+        }
+      }
+
+      final p = Uri.encodeComponent(id);
+      final sources = [
+        () => read('/api/v3/lesson-summary/student/presentation', {
+          ...summaryParams,
+          'presentation_id': id,
+        }, student),
+        () => read('/api/v3/classroom-report/student/ppt', {
+          ...reportParams,
+          'presentationId': id,
+        }, overview),
+        if (classId.isNotEmpty)
+          () => read('/v2/api/web/lessonafter/presentation/$p', {
+            'classroom_id': classId,
+          }, student),
+        () => read('/api/v3/lesson/presentation/fetch', {
+          'presentation_id': id,
+        }, student),
+        if (activity?.isCourseware == true &&
+            classId.isNotEmpty &&
+            titles.length == 1)
+          () async {
+            final data = await read('/v2/api/web/cards/detlist/$l', {
+              'classroom_id': classId,
+            }, student);
+            return _cardPresentation(data, activity!.title);
+          },
+      ];
+      HistoryIssue? issue;
+      var hasMetadata = cached?.slides.isNotEmpty == true;
+      for (final fetch in sources) {
+        try {
+          final result = await fetch();
+          if (result is! Map)
+            throw const HistoryException(HistoryIssue.invalid);
+          final returnedLesson = result['lesson_id'] ?? result['lessonId'];
+          final returnedId =
+              result['presentation_id'] ?? result['presentationId'];
+          if ((returnedLesson != null && '$returnedLesson' != lessonId) ||
+              (returnedId != null && '$returnedId' != id)) {
+            throw const HistoryException(HistoryIssue.invalid);
           }
-          final returnedLesson = data['lesson_id'] ?? data['lessonId'];
-          if (returnedLesson != null && returnedLesson.toString() != lessonId) {
-            continue;
+          final data = Map<String, dynamic>.from(result);
+          final rawSlides = Presentation.rawSlidesOf(data);
+          if (rawSlides == null || rawSlides.isEmpty) {
+            throw const HistoryException(HistoryIssue.invalid);
+          }
+          final reportSlides = data.containsKey('slideList');
+          if (reportSlides) {
+            final visible = rawSlides
+                .whereType<Map>()
+                .where((slide) => slide['visible'] != false)
+                .indexed
+                .toList();
+            visible.sort((a, b) {
+              final x = int.tryParse('${a.$2['index']}');
+              final y = int.tryParse('${b.$2['index']}');
+              return x != null && y != null && x != y
+                  ? x.compareTo(y)
+                  : (x == null) != (y == null)
+                  ? (x == null ? 1 : -1)
+                  : a.$1.compareTo(b.$1);
+            });
+            data['slides'] = [for (final item in visible) item.$2];
+          }
+          if (titles[id]?.isNotEmpty == true) {
+            data.putIfAbsent('title', () => titles[id]);
           }
           final parsed = Presentation.fromJson(data);
-          if (parsed.slides.isEmpty) continue;
-          checkSession();
-          await PptCache.save(
-            lessonId,
-            presId,
-            data,
-            courseId: courseId,
-            courseName: courseName,
-            verifyDisk: true,
-          );
-          checkSession();
-          if (await SlideImageStore.ensureAllSlides(lessonId, parsed.slides)) {
-            complete.add(presId);
+          if (parsed.slides.isEmpty ||
+              parsed.slides.length != Presentation.rawSlidesOf(data)?.length ||
+              (cached != null && parsed.slides.length < cached.slides.length)) {
+            throw const HistoryException(HistoryIssue.invalid);
           }
-          break;
-        }
-      } catch (e) {
-        AppLogger.w(_tag, '拉取课件 presentation $presId 失败：$e');
-      }
-      if (!complete.contains(presId)) failed.add(presId);
-    }
-
-    checkSession();
-    // 4. 若为 Type 2 课件资料或仍为空，尝试拉取课件资料卡片 /v2/api/web/cards/detlist/{coursewareId}
-    if (complete.isEmpty &&
-        effectiveClassroomId.isNotEmpty &&
-        (activity?.isCourseware == true ||
-            candidatePresIds.singleOrNull == lessonId)) {
-      try {
-        final cardData = await api.getCardsDetList(
-          lessonId,
-          effectiveClassroomId,
-        );
-        if (cardData != null) {
-          final title =
-              (cardData['Title'] ??
-                      cardData['title'] ??
-                      activity?.title ??
-                      courseName)
-                  .toString();
-          final rawSlides =
-              cardData['Slides'] ??
-              cardData['slides'] ??
-              cardData['Cards'] ??
-              cardData['cards'] ??
-              cardData['det_list'];
-          if (rawSlides is List && rawSlides.isNotEmpty) {
-            final List<Map<String, dynamic>> slides = [];
-            for (var i = 0; i < rawSlides.length; i++) {
-              final item = rawSlides[i];
-              if (item is Map) {
-                slides.add({
-                  'id': (item['id'] ?? item['Index'] ?? i + 1).toString(),
-                  'index': i + 1,
-                  'cover':
-                      (item['Cover'] ??
-                              item['cover'] ??
-                              item['url'] ??
-                              item['image'] ??
-                              '')
-                          .toString(),
-                  'shapes': const [],
-                  'note': (item['text'] ?? item['desc'] ?? '').toString(),
-                });
-              }
-            }
-            if (slides.isNotEmpty) {
-              final constructed = {
-                'title': title,
-                'width': 720,
-                'height': 540,
-                'version': '1.0',
-                'slides': slides,
-              };
-              checkSession();
-              await PptCache.save(
-                lessonId,
-                lessonId,
-                constructed,
-                courseId: courseId,
-                courseName: courseName,
-                verifyDisk: true,
-              );
-              final pres = Presentation.fromJson(constructed);
-              checkSession();
-              if (await SlideImageStore.ensureAllSlides(
-                lessonId,
-                pres.slides,
-              )) {
-                complete.add(lessonId);
-                failed.remove(lessonId);
-              }
-              AppLogger.i(
-                _tag,
-                '已缓存课件资料卡片元数据: $lessonId (${pres.slides.length} 页)，等待图片补齐',
-              );
-            }
+          checkSession();
+          final ready =
+              await SlideImageStore.ensureAllSlides(lessonId, parsed.slides) &&
+              parsed.slides.length >= (pageCounts[id] ?? 0);
+          checkSession();
+          if (ready || !hasMetadata) {
+            await PptCache.save(
+              lessonId,
+              id,
+              data,
+              courseId: courseId,
+              courseName: courseName,
+              verifyDisk: true,
+            );
+            hasMetadata = true;
           }
+          if (ready) {
+            complete.add(id);
+            break;
+          }
+          issue = prioritize(issue, HistoryIssue.images);
+        } on HistoryException catch (e) {
+          issue = prioritize(issue, e.issue);
+        } catch (_) {
+          issue = prioritize(issue, HistoryIssue.invalid);
         }
-      } catch (e) {
-        AppLogger.d(_tag, '课件资料卡片抓取失败: $e');
       }
+      if (!complete.contains(id)) issues[id] = issue ?? HistoryIssue.missing;
     }
-
     checkSession();
-    return LessonDownload(complete, failed);
+    AppLogger.d(
+      _tag,
+      '历史课件：发现 ${titles.length}，完整 ${complete.length}，'
+      '失败类型 ${issues.values.map((issue) => issue.name).toSet()}',
+    );
+    return LessonDownload(
+      complete,
+      issues.keys.toSet(),
+      presentations: titles,
+      issues: issues,
+      pageCounts: pageCounts,
+      discoveryIssue: catalogRead ? null : discoveryIssue,
+    );
+  }
+
+  static Map<String, dynamic> _cardPresentation(Object? data, String title) {
+    if (data is! Map) throw const HistoryException(HistoryIssue.invalid);
+    final slides =
+        data['Slides'] ??
+        data['slides'] ??
+        data['Cards'] ??
+        data['cards'] ??
+        data['det_list'];
+    if (slides is! List) throw const HistoryException(HistoryIssue.invalid);
+    return {
+      'title': data['Title'] ?? data['title'] ?? title,
+      'slides': [
+        for (final (index, item) in slides.whereType<Map>().indexed)
+          {
+            'id': (item['id'] ?? item['Index'] ?? index + 1).toString(),
+            'index': index + 1,
+            'cover':
+                item['Cover'] ??
+                item['cover'] ??
+                item['url'] ??
+                item['image'] ??
+                '',
+            'note': item['text'] ?? item['desc'] ?? '',
+          },
+      ],
+    };
   }
 }

@@ -458,6 +458,18 @@ class CourseCache {
     return result;
   }
 
+  static Future<List<String>> readPresentationOrder(String lessonId) async {
+    final directory = await lessonDir(lessonId, create: false);
+    final data = await readJson(File(p.join(directory.path, 'presentation-order.json')));
+    final ids = data?['ids'];
+    return ids is List ? ids.whereType<String>().toList() : [];
+  }
+
+  static Future<void> writePresentationOrder(String lessonId, List<String> ids) async {
+    final directory = await lessonDir(lessonId);
+    await writeJson(File(p.join(directory.path, 'presentation-order.json')), {'ids': ids});
+  }
+
   /// 列出某节课缓存的所有 PPT（按落盘时间倒序）。
   static Future<List<CachedPresentation>> listPresentations(
     String lessonId,
@@ -508,7 +520,13 @@ class CourseCache {
       AppLogger.w(_tag, '列课件失败：$e');
     }
 
-    result.sort((a, b) => b.savedAt.compareTo(a.savedAt));
+    final order = await readPresentationOrder(lessonId);
+    final rank = {for (final (index, id) in order.indexed) id: index};
+    result.sort((a, b) {
+      final byOrder = (rank[a.presentationId] ?? order.length)
+          .compareTo(rank[b.presentationId] ?? order.length);
+      return byOrder == 0 ? b.savedAt.compareTo(a.savedAt) : byOrder;
+    });
     return result;
   }
 

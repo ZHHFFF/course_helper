@@ -1,6 +1,5 @@
 import 'dart:io';
 import 'dart:isolate';
-import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:image/image.dart' as img;
@@ -28,8 +27,8 @@ class PptExportProgress {
 /// PPT 导出为 PDF
 ///
 /// 设计要点：
-/// 1. JPEG 和 PNG 保留原始字节；其他图片无损转为 PNG。
-/// 2. 图片并行预处理，PDF 在后台 isolate 合成。
+/// 1. RGB JPEG 直接流式嵌入，其他格式按原尺寸无损嵌入。
+/// 2. 后台 isolate 逐张读取和解码，不预先把整个课件读入内存。
 /// 3. 任一页失败时拒绝导出，避免分享缺页的课件
 class PptExporter {
   PptExporter._();
@@ -59,56 +58,19 @@ class PptExporter {
       );
     }
 
-    final stopwatch = Stopwatch()..start();
-    final uniquePaths = paths.toSet().toList();
-    final total = uniquePaths.length;
-    final images = <String, TransferableTypedData>{};
-    var next = 0;
-    var processed = 0;
-
-    void reportPreparation() {
-      onProgress?.call(
-        PptExportProgress(
-          progress: 0.4 * processed / total,
-          current: processed,
-          total: total,
-          message: '正在处理幻灯片 ($processed/$total)…',
-        ),
-      );
-    }
-
-    reportPreparation();
-
-    Future<void> worker() async {
-      while (next < uniquePaths.length) {
-        final path = uniquePaths[next++];
-        try {
-          final (bytes, webp) = await _prepareImage(path);
-          final normalized = webp ? await _convertWebp(bytes) : bytes;
-          images[path] = TransferableTypedData.fromList([normalized]);
-        } catch (e) {
-          debugPrint('导出 PDF：跳过 $path（$e）');
-        }
-        processed++;
-        reportPreparation();
-      }
-    }
-
-    const concurrency = 4;
-    await Future.wait([
-      for (var i = 0; i < concurrency && i < uniquePaths.length; i++) worker(),
-    ]);
-    stopwatch.stop();
-    debugPrint(
-      '导出 PDF：图片预处理耗时 ${stopwatch.elapsedMilliseconds}ms'
-      '（${uniquePaths.length} 张图片，${paths.length} 页）',
+    final total = paths.toSet().length;
+    onProgress?.call(
+      PptExportProgress(
+        progress: 0,
+        current: 0,
+        total: total,
+        message: '正在处理幻灯片 (0/$total)…',
+      ),
     );
-
     final port = onProgress == null ? null : ReceivePort();
     try {
       final resultFuture = compute(_assembleWithProgress, (
         paths,
-        images,
         total,
         port?.sendPort,
       ));
@@ -135,7 +97,6 @@ class PptExporter {
       return result;
     } finally {
       port?.close();
-      images.clear();
     }
   }
 }
@@ -169,11 +130,11 @@ class PptPdfResult {
 }
 
 Future<PptPdfResult> _assembleWithProgress(
-  (List<String>, Map<String, TransferableTypedData>, int, SendPort?) input,
+  (List<String>, int, SendPort?) input,
 ) async {
-  final (paths, images, total, port) = input;
+  final (paths, total, port) = input;
   try {
-    return await _assemblePdf(paths, images, total, port);
+    return await _assemblePdf(paths, total, port);
   } finally {
     port?.send(null);
   }
@@ -181,7 +142,6 @@ Future<PptPdfResult> _assembleWithProgress(
 
 Future<PptPdfResult> _assemblePdf(
   List<String> imagePaths,
-  Map<String, TransferableTypedData> prepared,
   int total,
   SendPort? progressPort,
 ) async {
@@ -189,6 +149,7 @@ Future<PptPdfResult> _assemblePdf(
   final imageContext = pw.Context(document: doc.document);
   final skipped = <String>[];
   var written = 0;
+  var processed = 0;
   // 重复幻灯片复用图片资源，PDF 页数和顺序仍按原始输入保留。
   final images = <String, pw.ImageProxy>{};
   final failed = <String>{};
@@ -202,15 +163,20 @@ Future<PptPdfResult> _assemblePdf(
       }
       var image = images[path];
       if (image == null) {
-        final bytes = prepared.remove(path);
-        if (bytes == null) {
-          failed.add(path);
-          skipped.add(path);
-          continue;
+        try {
+          image = pw.ImageProxy(_loadImage(imageContext, path));
+        } finally {
+          processed++;
+          progressPort?.send(
+            PptExportProgress(
+              progress:
+                  0.95 * (processed + index) / (total + imagePaths.length),
+              current: processed,
+              total: total,
+              message: '正在处理幻灯片 ($processed/$total)…',
+            ),
+          );
         }
-        final source = pw.MemoryImage(bytes.materialize().asUint8List());
-        // 提前解码一次，让坏图能计入 skipped；后续页面直接复用 PDF 资源。
-        image = pw.ImageProxy(source.resolve(imageContext, PdfPoint.zero));
         images[path] = image;
       }
 
@@ -231,13 +197,13 @@ Future<PptPdfResult> _assemblePdf(
       failed.add(path);
       images.remove(path);
       skipped.add(path);
-      debugPrint('导出 PDF：跳过 $path（$e）');
+      debugPrint('导出 PDF：图片无法读取或解码（${e.runtimeType}）');
     } finally {
       final pages = index + 1;
       progressPort?.send(
         PptExportProgress(
-          progress: 0.4 + 0.55 * pages / imagePaths.length,
-          current: total,
+          progress: 0.95 * (processed + pages) / (total + imagePaths.length),
+          current: processed,
           total: total,
           message: '正在组装 PDF 页面 ($pages/${imagePaths.length})…',
         ),
@@ -246,7 +212,6 @@ Future<PptPdfResult> _assemblePdf(
   }
 
   images.clear();
-  prepared.clear();
   if (skipped.isNotEmpty) {
     return PptPdfResult(
       bytes: null,
@@ -289,27 +254,51 @@ Future<PptPdfResult> _assemblePdf(
   }
 }
 
-// 单独构造闭包，避免把预处理池中的其他图片一起发给 worker。
-Future<(Uint8List, bool)> _prepareImage(String path) =>
-    Isolate.run(() => _loadAndNormalize(path));
-
-(Uint8List, bool) _loadAndNormalize(String path) {
-  final raw = File(path).readAsBytesSync();
+PdfImage _loadImage(pw.Context context, String path) {
+  final file = File(path);
+  final raw = file.readAsBytesSync();
   if (raw.length > 3 && raw[0] == 0xff && raw[1] == 0xd8) {
-    // PDF 库只读 JPEG 尺寸就会接受半文件。
     if (!_hasCompleteJpeg(raw)) throw const FormatException('JPEG 数据不完整');
-    return (raw, false);
+    final info = PdfJpegInfo(raw);
+    if (info.isRGB && info.width != null) {
+      final rawLength = raw.length;
+      return PdfImage.jpegStream(
+        context.document,
+        width: info.width!,
+        height: info.height,
+        orientation: info.orientation,
+        length: rawLength,
+        write: (output) {
+          final input = file.openSync();
+          try {
+            var remaining = input.lengthSync();
+            if (remaining != rawLength) {
+              throw const FormatException('导出期间图片已变更');
+            }
+            while (remaining > 0) {
+              final chunk = input.readSync(
+                remaining > 65536 ? 65536 : remaining,
+              );
+              if (chunk.isEmpty) throw const FormatException('导出期间图片已变更');
+              output.putBytes(chunk);
+              remaining -= chunk.length;
+            }
+          } finally {
+            input.closeSync();
+          }
+        },
+      );
+    }
+    return PdfImage.jpeg(context.document, image: raw);
   }
 
   final data = ByteData.sublistView(raw);
   if (raw.length >= 8 &&
       data.getUint32(0) == 0x89504e47 &&
-      data.getUint32(4) == 0x0d0a1a0a) {
-    if (!_isCompletePng(data)) throw const FormatException('PNG 数据不完整');
-    return (raw, false);
+      data.getUint32(4) == 0x0d0a1a0a &&
+      !_isCompletePng(data)) {
+    throw const FormatException('PNG 数据不完整');
   }
-
-  // 缓存文件使用 .bin 扩展名，按 RIFF/WEBP 签名识别。
   if (raw.length >= 12 &&
       data.getUint32(0) == 0x52494646 &&
       data.getUint32(8) == 0x57454250) {
@@ -317,12 +306,10 @@ Future<(Uint8List, bool)> _prepareImage(String path) =>
     if (riffSize < 4 || riffSize + 8 > raw.length) {
       throw const FormatException('WebP 数据不完整');
     }
-    return (raw, true);
   }
-
   final decoded = img.decodeImage(raw);
   if (decoded == null) throw const FormatException('无法解码图片');
-  return (img.encodePng(decoded), false);
+  return PdfImage.fromImage(context.document, image: decoded);
 }
 
 /// 调用方已检查 8 字节 PNG 签名。IEND 块长度为零，CRC 为固定值。
@@ -333,23 +320,6 @@ bool _isCompletePng(ByteData data) {
       data.getUint32(end) == 0 &&
       data.getUint32(end + 4) == 0x49454e44 &&
       data.getUint32(end + 8) == 0xae426082;
-}
-
-/// 从根 isolate 调用 Flutter 引擎解码，保留第一帧及透明通道。
-Future<Uint8List> _convertWebp(Uint8List bytes) async {
-  final codec = await ui.instantiateImageCodec(bytes);
-  try {
-    final frame = await codec.getNextFrame();
-    try {
-      final png = await frame.image.toByteData(format: ui.ImageByteFormat.png);
-      if (png == null) throw const FormatException('无法转换 WebP 图片');
-      return png.buffer.asUint8List(png.offsetInBytes, png.lengthInBytes);
-    } finally {
-      frame.image.dispose();
-    }
-  } finally {
-    codec.dispose();
-  }
 }
 
 bool _hasCompleteJpeg(Uint8List raw) {

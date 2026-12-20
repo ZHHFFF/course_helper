@@ -32,8 +32,8 @@ class RCActivity {
     this.raw = const {},
   });
 
-  /// 是否为课堂教学活动（Type 14）
-  bool get isLesson => type == 14;
+  /// 课堂教学（14）和带授课记录的线上课堂（3）。
+  bool get isLesson => type == 14 || type == 3;
 
   /// 是否为课件资料（Type 2）
   bool get isCourseware => type == 2;
@@ -50,6 +50,8 @@ class RCActivity {
     switch (type) {
       case 14:
         return '课堂教学';
+      case 3:
+        return '线上课堂';
       case 2:
         return '课件资料';
       case 6:
@@ -65,7 +67,7 @@ class RCActivity {
 
   factory RCActivity.fromJson(Map<String, dynamic> json, {String classroomId = ''}) {
     final id = (json['id'] ?? json['activity_id'] ?? json['lesson_id'] ?? json['lessonId'] ?? '').toString().trim();
-    final type = (json['type'] as num?)?.toInt() ??
+    final type = (json['type'] is num ? (json['type'] as num).toInt() : null) ??
         int.tryParse(json['type']?.toString() ?? '0') ??
         0;
     final title = (json['title'] ?? json['name'] ?? '未命名活动').toString().trim();
@@ -87,7 +89,7 @@ class RCActivity {
         }
       }
     }
-    if (type == 14 && (coursewareId.isEmpty || coursewareId == 'null')) {
+    if ((type == 14 || type == 3) && (coursewareId.isEmpty || coursewareId == 'null')) {
       coursewareId = (json['lesson_id'] ?? json['lessonId'] ?? '').toString().trim();
     }
     if (coursewareId.isEmpty || coursewareId == 'null') {
@@ -100,7 +102,7 @@ class RCActivity {
     }
 
     int createdAt = 0;
-    final createdRaw = json['created'] ?? json['created_at'] ?? json['startTime'] ?? json['date'];
+    final createdRaw = json['create_time'] ?? json['created'] ?? json['created_at'] ?? json['startTime'] ?? json['date'];
     if (createdRaw is num) {
       createdAt = createdRaw.toInt();
       if (createdAt > 0 && createdAt < 10000000000) {
@@ -265,6 +267,8 @@ class RCActivity {
     // 3. 顶层 res_list / resList 资源列表与 presentations 列表
     scanItems(json['res_list'] ?? json['resList'] ?? json['resources']);
     scanItems(json['presentations']);
+    scanItems(json['presentationIds']);
+    scanItems(json['presentation_ids']);
 
     return ids.toList();
   }

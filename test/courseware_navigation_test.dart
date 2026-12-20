@@ -168,6 +168,13 @@ void main() {
             ];
           } else if (path.endsWith('/lesson/checkin')) {
             data = {};
+          } else if (path.endsWith('/student/review')) {
+            data = {
+              'timelineList': [
+                {'type': 'slide', 'presentationId': 'A'},
+                if (!onlyA) {'type': 'slide', 'presentationId': 'B'},
+              ],
+            };
           } else if (path.endsWith('/lesson-summary/student')) {
             data = {
               'presentations': [
@@ -182,9 +189,7 @@ void main() {
             ];
           } else if (path.endsWith('/student/lesson-info')) {
             data = {
-              'presentation_list': [
-                if (!onlyA) {'id': 'B'},
-              ],
+              'presentationIds': [if (!onlyA) 'B'],
             };
           } else if (path.endsWith('/presentation/fetch')) {
             final id = options.uri.queryParameters['presentation_id']!;
@@ -198,6 +203,10 @@ void main() {
                   {'index': i, 'cover': 'https://mock.invalid/$id/$i.png'},
               ],
             };
+          } else if (path.contains('/lesson-summary/student/presentation') ||
+              path.endsWith('/student/ppt') ||
+              path.contains('/lessonafter/presentation/')) {
+            return {'code': 404};
           }
           return {'code': 0, 'data': data};
         }),
@@ -251,6 +260,15 @@ void main() {
       expect(requests, ['A', 'B', if (partial) 'B']);
       await tester.pumpWidget(const SizedBox.shrink());
       await flushClassroomTasks(tester);
+      await tester.tap(find.text('选择课件并合并 PDF'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('导出').last);
+      for (var i = 0; i < 55 && shared.length < 3; i++) {
+        await flushClassroomTasks(tester);
+      }
+      expect(shared, hasLength(3));
+      final merged = latin1.decode(File(shared.last).readAsBytesSync());
+      expect(RegExp(r'/Type\s*/Page\b').allMatches(merged), hasLength(3));
     });
   }
 
